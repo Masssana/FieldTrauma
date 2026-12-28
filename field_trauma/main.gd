@@ -140,6 +140,8 @@ func _mod_init(a):
 	_slider("head_percent","Повреждение головы (%)","Для мощных взрывов. Остаток до 100% — одна конечность.",29)
 	_slider("multi_percent","Несколько конечностей (%)","Если сумма трёх шансов выше 100%, они уменьшаются пропорционально.",43)
 	_slider("radius_percent","Радиус эффекта (%)","100 — обычный радиус. Влияет только на визуальный эффект, без изменения урона.",100,300,10)
+	_slider("dust_percent","Пыль на форме (%)","Интенсивность загрязнения ткани при новых повреждениях.",55)
+	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -364,9 +366,10 @@ void vertex(){pos=VERTEX;}
 void fragment(){
 	float veins = grain(pos*vec3(117.0,29.0,145.0));
 	float detail = grain(pos*290.0);
-	float h = veins*0.75+detail*0.25;
+	float patches = grain(pos*32.0);
+	float h = veins*0.55+detail*0.18+patches*0.27;
 	ALBEDO = pow(COLOR.rgb,vec3(2.2))*(0.62+0.78*h);
-	ROUGHNESS = clamp(0.73-moisture*0.35-h*0.19,0.27,0.74);
+	ROUGHNESS = clamp(0.83-moisture*0.34-h*0.23-patches*0.13,0.27,0.74);
 	vec3 n = FRONT_FACING ? NORMAL : -NORMAL;
 	vec3 dx = dFdx(VERTEX), dy = dFdy(VERTEX);
 	vec3 grad = cross(dy,n)*dFdx(h)+cross(n,dx)*dFdy(h);
@@ -403,6 +406,9 @@ func _wound(parent, radius, sign_y, seed_value, edges):
 		center += pair[0]+pair[1]
 	center /= 2.0*edges.size()
 	var depth = Vector3.UP*sign_y*radius
+	var fray = _percent("fray_percent",65)*0.01
+	var phase = float(seed_value%127)*0.71
+	var threads = 0
 	for pair in edges:
 		var a = pair[0]
 		var b = pair[1]
@@ -422,6 +428,15 @@ func _wound(parent, radius, sign_y, seed_value, edges):
 		for v in [a,b,a.lerp(c,0.42)+fold,b,b.lerp(d,0.42)+fold,a.lerp(c,0.42)+fold]:
 			st.set_color(Color("482a21") if v==a or v==b else Color("240e09"))
 			st.add_vertex(v)
+		var wear = sin(phase+33.0*a.x/radius+19.0*a.z/radius)
+		if threads<18 and wear>1.0-fray and a.distance_to(b)>0.002:
+			var root = a.lerp(b,0.42)
+			var tip = root.lerp(center,0.12)+depth*fray*(0.14+0.29*wear)
+			var strand = (b-a).normalized()*minf(0.004,radius*0.04)
+			for v in [root-strand,root+strand,tip]:
+				st.set_color(Color("56382b") if v!=tip else Color("987759"))
+				st.add_vertex(v)
+			threads+=1
 		if abs(sin(a.x/radius*47.0))>0.94:
 			for v in [c,d,c.lerp(center,0.38)+depth*0.29]:
 				st.set_color(Color("581412"))
@@ -581,14 +596,31 @@ func _cut(id,unit,sk,variant):
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var uv = a[Mesh.ARRAY_TEX_UV]
+	# Preserve the previous cut on paired injuries. Never edit shared material resources.
 	var stains := PackedColorArray()
-	stains.resize(len(verts))
-	stains.fill(Color.WHITE)
+	var paired = not effects[id].is_empty() and a[Mesh.ARRAY_COLOR]!=null
+	if paired:
+		stains = a[Mesh.ARRAY_COLOR].duplicate()
+	else:
+		stains.resize(len(verts))
+		stains.fill(Color.WHITE)
+	var dust = _percent("dust_percent",55)*0.01
+	var winter = bool(unit.get("winter_kit"))
+	var tint = Color("cacecf") if winter else Color("ad8665")
+	var soot = clampf(float(hit.chance),0,1)
+	var phase = float(id%173)*0.37
 	for i in len(verts):
-		if local[i] != Vector3.ZERO:
-			var d = local[i].length()/length
-			var intensity = clampf((0.59-d)*3.4+sin(local[i].z*72.0)*0.07,0,1)
-			stains[i] = Color.WHITE.lerp(Color(0.53,0.028,0.018),intensity)
+		var pos = verts[i]
+		var coarse = sin(pos.x*8.3+phase+pos.y*3.1)*cos(pos.z*12.7-pos.y*6.2)
+		var grain = sin(pos.x*86.0+pos.z*43.0)*cos(pos.y*112.0+phase)
+		if not paired and dust>0:
+			var dirt = clampf(0.34+0.38*coarse+0.13*grain,0,1)
+			stains[i] = Color.WHITE.lerp(tint,dust*dirt*(0.65+0.35*soot))
+		if local[i]!=Vector3.ZERO:
+			var d = local[i].length()/maxf(length,0.16)
+			var intensity = smoothstep(0.0,0.35,0.57-d+0.11*coarse+0.048*grain)
+			var edge = Color("812015").lerp(Color("370d09"),clampf(intensity*0.52+soot*0.26+grain*0.14,0,1))
+			stains[i] = stains[i].lerp(edge,intensity)
 	var boundary := {}
 	var count = 0
 	var crown = -INF
