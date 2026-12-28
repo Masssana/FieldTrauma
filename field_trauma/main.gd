@@ -208,7 +208,8 @@ func _process(delta):
 					var axis = _world(e.sk,e.tip)-at
 					e.cap.global_position = at+axis*e.fraction
 					if axis.length()>0.001:
-						e.cap.quaternion = Quaternion(Vector3.UP,axis.normalized()*(-1 if e.torso else 1))
+						var pose = (e.sk.global_basis*e.sk.get_bone_global_pose(e.idx).basis).orthonormalized()
+						e.cap.global_basis = pose*e.rim_basis
 		else:
 			_apply(id,unit)
 
@@ -454,7 +455,37 @@ void fragment() {
 	layer.set_shader_parameter("strength",strength)
 	return layer
 
-func _wound(parent, radius, sign_y, seed_value, edges):
+# UV splits can leave open arcs between triangles with different vertex IDs.
+# Back the rim with a recessed, tapered sleeve fitted to the median girth.
+func _backing(st, edges, center, depth, radius, phase):
+	var sizes = []
+	for pair in edges:
+		var offset = pair[0]-center
+		sizes.append(Vector2(offset.x,offset.z).length())
+	sizes.sort()
+	var width = clampf(sizes[sizes.size()/2],radius*0.58,radius*1.12)
+	var rings = []
+	for k in 3:
+		var ring = []
+		for i in 20:
+			var a = TAU*i/20.0
+			var wave = sin(3.0*a+phase)*0.064+cos(7.0*a)*0.032
+			var side = Vector3(cos(a),0,sin(a))*width*(1.0+wave)
+			ring.append(center+side*[0.43,0.93,0.79][k]-depth*([0.08,0.19,0.64][k]+wave))
+		rings.append(ring)
+	for i in 20:
+		var j = (i+1)%20
+		st.set_color(Color("4a100d"))
+		for point in [center-depth*0.14,rings[0][i],rings[0][j]]:
+			st.add_vertex(point)
+		for k in 2:
+			st.set_color(Color("400d0a") if k==0 else Color("280b09"))
+			var a = rings[k]
+			var b = rings[k+1]
+			for point in [a[i],a[j],b[i],b[i],a[j],b[j]]:
+				st.add_vertex(point)
+
+func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var center := Vector3.ZERO
@@ -462,8 +493,12 @@ func _wound(parent, radius, sign_y, seed_value, edges):
 		center += pair[0]+pair[1]
 	center /= 2.0*edges.size()
 	var depth = Vector3.UP*sign_y*radius
+	# Keep the fill near the local rim even if one connected edge is dense.
+	center.y = clampf(center.y,-radius*0.28,radius*0.28)
 	var fray = _percent("fray_percent",65)*0.01
 	var phase = float(seed_value%127)*0.71
+	if joint:
+		_backing(st,edges,center,depth,radius,phase)
 	var threads = 0
 	for pair in edges:
 		var a = pair[0]
@@ -471,23 +506,26 @@ func _wound(parent, radius, sign_y, seed_value, edges):
 		var inner := []
 		for v in pair:
 			var noise = sin(v.x/radius*11.0+seed_value%23)*cos(v.z/radius*9.0)
-			inner.append(center.lerp(v,0.74)+depth*(0.11+noise*0.22))
+			inner.append(center.lerp(v,0.73+noise*0.065)+depth*(0.045+noise*0.115))
 		var c = inner[0]
 		var d = inner[1]
-		for v in [a,b,c,b,d,c,c,d,center-depth*0.34]:
+		var mid = center-depth*0.18
+		var m = mid.lerp(c,0.48)+depth*0.05*sin(c.x*51.0)
+		var n = mid.lerp(d,0.48)+depth*0.05*sin(d.x*51.0)
+		for v in [a,b,c,b,d,c,c,d,m,d,n,m,m,n,mid]:
 			var edge = v==a or v==b
 			var tone = 0.5+0.5*sin((v.x+v.z)*26.0/radius)
 			st.set_color(Color("33100e") if edge else Color("480e0b").lerp(Color("902c21"),tone))
 			st.add_vertex(v)
 		# Fold a narrow, irregular rim inward from the actual garment edge.
-		var fold = depth*(0.07+0.12*abs(sin(a.z*58.0)))
+		var fold = depth*(0.04+0.065*abs(sin(a.z*58.0)))
 		for v in [a,b,a.lerp(c,0.42)+fold,b,b.lerp(d,0.42)+fold,a.lerp(c,0.42)+fold]:
 			st.set_color(Color("482a21") if v==a or v==b else Color("240e09"))
 			st.add_vertex(v)
 		var wear = sin(phase+33.0*a.x/radius+19.0*a.z/radius)
 		if threads<18 and wear>1.0-fray and a.distance_to(b)>0.002:
 			var root = a.lerp(b,0.42)
-			var tip = root.lerp(center,0.12)+depth*fray*(0.14+0.29*wear)
+			var tip = root.lerp(center,0.12)+depth*fray*(0.08+0.16*wear)
 			var strand = (b-a).normalized()*minf(0.004,radius*0.04)
 			for v in [root-strand,root+strand,tip]:
 				st.set_color(Color("56382b") if v!=tip else Color("987759"))
@@ -577,6 +615,20 @@ func _build(id,unit,sk,plan):
 	if effects[id].is_empty():
 		api.log_info("unsupported rig or cut "+str([unit.name,plan,sk.get_path()]))
 
+# Bind the cut edge and the cap to the same bone. Otherwise a blended
+# pelvis/knee vertex can pull a long spike out of the rim as the pose changes.
+func _trim(i, p, axis, radius, verts, weights, bones, stride, bind, to_mesh):
+	var height = axis.dot(p)
+	var radial = p-axis*height
+	if radial.length()>radius*1.95 or abs(height)>radius*1.45: return p
+	var limit = radius*(0.12+0.055*sin(radial.x*71.0+radial.z*49.0))
+	var fixed = radial.limit_length(radius*1.25)+axis*clampf(height,-limit,limit)
+	verts[i] = to_mesh*fixed
+	for j in stride:
+		weights[i*stride+j] = 1.0 if j==0 else 0.0
+		bones[i*stride+j] = bind
+	return fixed
+
 func _cut(id,unit,sk,variant):
 	var body = sk.find_child("Body",true,false)
 	if not body or not body.skin or not body.mesh or body.mesh.get_surface_count()!=1:
@@ -617,13 +669,18 @@ func _cut(id,unit,sk,variant):
 	var stride = int(len(bones)/len(verts))
 	var transforms := []
 	var use := []
+	var distal := []
+	var bind = -1
+	var joint = variant.ends_with("UpperLeg") or variant.ends_with("UpperArm")
 	for i in skin.get_bind_count():
 		var bone = sk.find_bone(skin.get_bind_name(i)) if skin.get_bind_name(i)!=&"" else skin.get_bind_bone(i)
 		if bone < 0:
 			return
+		if bone==idx: bind=i
 		var ancestor = bone
 		while ancestor >= 0 and ancestor != idx:
 			ancestor = sk.get_bone_parent(ancestor)
+		distal.append(ancestor==idx and bone!=idx)
 		use.append(ancestor != idx or bone==idx if torso else ancestor == idx)
 		transforms.append(sk.global_transform*sk.get_bone_global_pose(bone)*skin.get_bind_pose(i))
 	var local := PackedVector3Array()
@@ -633,17 +690,24 @@ func _cut(id,unit,sk,variant):
 	for i in len(verts):
 		var k = i*stride
 		var amount = 0.0
+		var beyond = 0.0
 		for j in stride:
 			if weights[k+j]>0 and use[bones[k+j]]:
 				amount += weights[k+j]
-		if amount < 0.001 and not torso:
+				if joint and distal[bones[k+j]]: beyond += weights[k+j]
+		if amount < (0.12 if joint else 0.001) and not torso:
 			continue
 		var v := Vector3.ZERO
 		for j in stride:
 			if weights[k+j]>0:
 				v += (transforms[bones[k+j]]*verts[i])*weights[k+j]
 		local[i] = v-cut
-		if amount>0.005 and axis.dot(local[i]) > length*0.048*sin(local[i].x*63.0+local[i].z*31.0):
+		# A folded knee or elbow can put distal bones behind the cut plane.
+		var edge = length*0.032*sin(local[i].x*63.0+local[i].z*31.0)
+		if joint:
+			if beyond>=0.45 or (amount>=0.48 and axis.dot(local[i])>edge):
+				eligible[i] = 1
+		elif amount>0.005 and axis.dot(local[i])>edge:
 			eligible[i] = 1
 	var indices = a[Mesh.ARRAY_INDEX]
 	if indices == null or indices.is_empty():
@@ -715,19 +779,52 @@ func _cut(id,unit,sk,variant):
 			keep.append(z)
 	if count < 10 or detached==0:
 		return
+	var radius = length*0.21
+	if torso: radius = 0.16
+	elif head: radius = 0.075
+	elif wrist: radius = 0.044
+	elif ankle: radius = 0.061
 	var seam := []
+	var detached_seam := []
+	var rim := {}
 	var inv = Quaternion(Vector3.UP,axis).inverse()
+	var to_mesh = Transform3D.IDENTITY
+	var lock_rim = joint and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
+	if lock_rim:
+		to_mesh = transforms[bind].affine_inverse()*Transform3D(Basis.IDENTITY,cut)
 	for k in range(0,keep.size(),3):
 		var x = keep[k]
 		var y = keep[k+1]
 		var z = keep[k+2]
 		if not (eligible[x] or eligible[y] or eligible[z]):
 			continue
+		if lock_rim:
+			for i in [x,y,z]:
+				if eligible[i] and not rim.has(i):
+					rim[i] = inv*_trim(i,local[i],axis,radius,verts,weights,bones,stride,bind,to_mesh)
 		for pair in [[x,y],[y,z],[z,x]]:
 			if boundary.has(Vector2i(mini(pair[0],pair[1]),maxi(pair[0],pair[1]))):
-				seam.append([inv*local[pair[0]],inv*local[pair[1]]])
+				var u = inv*local[pair[0]]
+				var v = inv*local[pair[1]]
+				# Exclude remote clothing islands and long bridges from the cap.
+				if not torso and not head:
+					var bound = maxf(radius*1.95,0.10)
+					if maxf(u.length(),v.length())>bound or abs(u.y)>radius or abs(v.y)>radius: continue
+					if u.distance_to(v)>radius*1.5: continue
+				if u.distance_squared_to(v)<0.00000001: continue
+				detached_seam.append([u,v])
+				if lock_rim:
+					for i in pair:
+						if not rim.has(i):
+							rim[i] = inv*_trim(i,local[i],axis,radius,verts,weights,bones,stride,bind,to_mesh)
+					u = rim[pair[0]]
+					v = rim[pair[1]]
+				seam.append([u,v])
 	if seam.size()<3:
 		return
+	a[Mesh.ARRAY_VERTEX] = verts
+	a[Mesh.ARRAY_WEIGHTS] = weights
+	a[Mesh.ARRAY_BONES] = bones
 	a[Mesh.ARRAY_INDEX] = keep
 	var replace := ArrayMesh.new()
 	replace.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,a,[],{},original.surface_get_format(0) & 0x0ffff000)
@@ -749,14 +846,9 @@ func _cut(id,unit,sk,variant):
 	var other := Node3D.new()
 	limb.add_child(other)
 	other.quaternion = cap.quaternion
-	var radius = length*0.21
-	if torso: radius = 0.16
-	elif head: radius = 0.075
-	elif wrist: radius = 0.044
-	elif ankle: radius = 0.061
-	_wound(cap,radius,1,id,seam)
+	_wound(cap,radius,1,id,seam,joint)
 	if not head:
-		_wound(other,radius,-1,id+1,seam)
+		_wound(other,radius,-1,id+1,detached_seam,joint)
 	if torso:
 		_folds(cap,radius)
 	var side = Vector3(axis.z,0,-axis.x).normalized()
@@ -774,7 +866,8 @@ func _cut(id,unit,sk,variant):
 		limb.visible = unit.get("helmet_off")!=true
 	var spin_axis = (heading.cross(Vector3.UP)+Vector3.UP*rng.randf_range(-0.55,0.55)).normalized()
 	var part = {"center":limb.mesh.get_aabb().get_center(),"head":head,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
-	part.merge({"strength":strength,"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
+	var pose = (sk.global_basis*sk.get_bone_global_pose(idx).basis).orthonormalized()
+	part.merge({"rim_basis":pose.inverse()*cap.basis,"strength":strength,"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
 	effects[id].append(part)
 	body.mesh = replace
 	if layer: body.material_overlay = layer
