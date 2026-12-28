@@ -256,10 +256,133 @@ func _mark(e,p,n):
 	e.marks+=1
 	e.last_mark = p
 
+# FloorBody stays flat under shader craters. q_at increases towards the rim.
+# Estimate the downhill direction without treating the visual depth as a hole.
+func _inward(hit):
+	if not is_instance_valid(hit.collider) or hit.collider.name!="FloorBody": return Vector3.ZERO
+	var game = api.get_game()
+	if not is_instance_valid(game): return Vector3.ZERO
+	var arena = game.get_node_or_null("Arena")
+	if not arena or not "craters" in arena: return Vector3.ZERO
+	var map = arena.craters
+	if not is_instance_valid(map) or not map.has_method("q_at") or not map.has_method("radius_at"): return Vector3.ZERO
+	var p = hit.position
+	var radius = map.radius_at(p)
+	if radius<=0.0: return Vector3.ZERO
+	var q = map.q_at(p)
+	if q>=1.0: return Vector3.ZERO
+	var x = Vector3.RIGHT*0.16
+	var z = Vector3.BACK*0.16
+	var gradient = Vector3(map.q_at(p-x)-map.q_at(p+x),0,map.q_at(p-z)-map.q_at(p+z))
+	return (gradient*radius/0.32).limit_length(1.0)*smoothstep(0.0,0.28,q)*(1.0-smoothstep(0.72,1.0,q))
+
+# Only the first cut owns the rig adjustment and the contact pool.
+func _contact(e):
+	if not is_instance_valid(e.sk) or e.age < e.next_contact:
+		return
+	e.next_contact = e.age + (0.4 if e.age<6.0 else 1.4)
+	var space = e.sk.get_world_3d().direct_space_state
+	var pivot = e.sk.find_bone("Spine")
+	if pivot < 0:
+		return
+	var root = _world(e.sk,pivot)
+	if root.distance_to(e.last_root)>0.055 or e.age<2.8:
+		if is_instance_valid(e.pool):
+			e.pool.queue_free()
+			e.pool = null
+		e.last_root = root
+		e.next_contact = e.age + 0.35
+		return
+	var heights = []
+	for name in ["Spine","Neck","LeftUpperLeg","RightUpperLeg"]:
+		var idx = e.sk.find_bone(name)
+		if idx < 0: continue
+		var point = _world(e.sk,idx)
+		var floor_hit = _surface(space,point+Vector3.UP*0.42,point-Vector3.UP*0.78)
+		if floor_hit.is_empty() or floor_hit.normal.y<0.48: continue
+		heights.append(floor_hit.position.y+0.12-point.y)
+	if heights.size()>=3 and e.sk.position.is_equal_approx(e.local_rest+e.shift):
+		heights.sort()
+		var delta_y = heights[heights.size()/2]
+		if abs(delta_y)>0.025:
+			var parent_basis = e.sk.get_parent_node_3d().global_basis
+			var total = clampf((parent_basis*e.shift).y+delta_y,-0.28,0.18)
+			var next = parent_basis.inverse()*(Vector3.UP*total)
+			var change = parent_basis*(next-e.shift)
+			e.shift = next
+			e.sk.position = e.local_rest+next
+			root += change
+			e.last_root = root
+	var source = root + (_world(e.sk,e.idx).lerp(_world(e.sk,e.tip),e.fraction)-root).limit_length(0.26)
+	var hit = _surface(space,source+Vector3.UP*0.36,source-Vector3.UP*0.85)
+	var flow = Vector3.ZERO if hit.is_empty() else _inward(hit)
+	if is_instance_valid(e.pool):
+		if flow.distance_to(e.flow)<0.08 and not hit.is_empty() and hit.position.distance_to(e.anchor)<0.035 and hit.normal.dot(e.normal)>0.98 and e.refresh>e.age:
+			return
+		e.pool.queue_free()
+		e.pool = null
+	if hit.is_empty() or hit.normal.y<0.45: return
+	e.flow = flow
+	e.anchor = hit.position
+	e.normal = hit.normal
+	e.refresh = e.age+6.0
+	e.pool = _pool_mesh(space,e)
+
+func _pool_mesh(space,e):
+	var st = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var slope = (Vector3.DOWN.slide(e.normal)+e.flow*0.58).limit_length(0.75)
+	var size = clampf(0.27+e.radius*1.6,0.32,0.54)
+	var rows = [[Vector3.ZERO]]
+	var count = 32
+	for t in [0.48,0.83,1.0]:
+		var row = []
+		for i in count:
+			var a = TAU*i/count
+			var wave = 1.0+0.13*sin(3*a+e.phase)+0.085*cos(7*a-e.phase)+0.06*sin(9*a)
+			var offset = (Vector3(cos(a),0,sin(a)*0.82)*wave+slope*0.85)*size*t
+			var probe = e.anchor+offset
+			var r = _surface(space,probe+Vector3.UP*0.48,probe-Vector3.UP*0.48)
+			var valid = not r.is_empty() and r.normal.y>0.42 and r.position.y-e.anchor.y<0.14
+			row.append(r.position-e.anchor if valid else null)
+		rows.append(row)
+	var colors = [Color("480806fa"),Color("490805ed"),Color("64110bbc"),Color("7c251900")]
+	var triangles = 0
+	for k in 3:
+		for i in count:
+			var j = (i+1)%count
+			var a = rows[k][i%rows[k].size()]
+			var b = rows[k][j%rows[k].size()]
+			var c = rows[k+1][i]
+			var d = rows[k+1][j]
+			if a==null or b==null or c==null or d==null: continue
+			if maxf(abs(a.y-c.y),maxf(abs(b.y-d.y),abs(c.y-d.y)))>0.19: continue
+			var verts = [a,d,c] if k==0 else [a,d,c,a,b,d]
+			for v in verts:
+				st.set_color(colors[k] if v==a or v==b else colors[k+1])
+				st.add_vertex(v)
+			triangles+=1
+	if triangles==0: return null
+	st.generate_normals()
+	var node = MeshInstance3D.new()
+	node.mesh = st.commit()
+	var mat = StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.vertex_color_is_srgb = true
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mat.roughness = 0.42
+	node.material_override = mat
+	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	e.parts.add_child(node)
+	node.global_position = e.anchor+Vector3.UP*0.009
+	return node
+
 func _physics_process(dt):
 	if get_tree().paused:
 		return
 	for group in effects.values():
+		if not group.is_empty(): _contact(group[0])
 		for e in group:
 			if not is_instance_valid(e.limb):
 				continue
@@ -276,7 +399,7 @@ func _advance(e,dt):
 	if e.resting:
 		e.check = e.age+1.25
 		var support = _surface(space,p+Vector3.UP*0.08,p-Vector3.UP*(h+0.12))
-		if not support.is_empty() and abs(p.y-support.position.y-h)<0.07:
+		if not support.is_empty() and abs((p.y-support.position.y)*support.normal.y-h)<0.07:
 			return
 		for stain in e.stains:
 			if is_instance_valid(stain):
@@ -284,6 +407,7 @@ func _advance(e,dt):
 		e.stains.clear()
 		e.resting = false
 		e.age = 0.0
+		e.next_contact = 0.0
 	e.vel.y -= 9.81*dt
 	var q = p+e.vel*dt
 	var dir = e.vel.normalized()
@@ -295,11 +419,13 @@ func _advance(e,dt):
 	var ground = _surface(space,q+Vector3.UP*(h+0.13+abs(e.vel.y)*dt),q-Vector3.UP*(h+0.012))
 	if not ground.is_empty() and ground.normal.y>=0.52 and e.vel.dot(ground.normal)<=0:
 		var n = ground.normal
-		q.y = ground.position.y+h
+		q.y = ground.position.y+h/maxf(n.y,0.55)
 		var speed = -e.vel.dot(n)
 		if speed>1.3 or e.marks>0:
 			_mark(e,ground.position,n)
 		var slide = e.vel.slide(n)
+		if speed<1.6 and e.age<3.0:
+			slide += _inward(ground)*dt*7.0
 		var drag = 0.46
 		if ground.collider is StaticBody3D and ground.collider.physics_material_override:
 			drag = clampf(ground.collider.physics_material_override.friction,0.15,1.0)
@@ -311,7 +437,7 @@ func _advance(e,dt):
 			var tangent = along.slide(n).normalized()
 			if tangent.length()>0.5:
 				obj.quaternion = (Quaternion(along,tangent)*obj.quaternion).normalized()
-			if e.vel.length()<0.22 and n.y>0.81:
+			if e.vel.length()<0.22 and (n.y>0.81 or (e.age>3 and n.y>0.62)):
 				e.vel = Vector3.ZERO
 				e.resting = true
 				e.check = e.age+0.6
@@ -329,6 +455,8 @@ func _restore(id):
 		return
 	for i in range(effects[id].size()-1,-1,-1):
 		var e = effects[id][i]
+		if i==0 and is_instance_valid(e.sk) and e.sk.position.is_equal_approx(e.local_rest+e.shift):
+			e.sk.position = e.local_rest
 		if is_instance_valid(e.body) and e.body.mesh == e.replace:
 			e.body.mesh = e.original
 			e.body.set_surface_override_material(0,e.override)
@@ -717,6 +845,7 @@ func _cut(id,unit,sk,variant):
 		limb.visible = unit.get("helmet_off")!=true
 	var spin_axis = (heading.cross(Vector3.UP)+Vector3.UP*rng.randf_range(-0.55,0.55)).normalized()
 	var part = {"stains":[],"center":limb.mesh.get_aabb().get_center(),"head":head,"marks":0,"last_mark":Vector3.ZERO,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
+	part.merge({"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF,"pool":null,"phase":float(id%61)*0.1})
 	part.override = body.get_surface_override_material(0)
 	effects[id].append(part)
 	body.mesh = replace
