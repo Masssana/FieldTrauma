@@ -140,7 +140,7 @@ func _mod_init(a):
 	_slider("head_percent","Повреждение головы (%)","Для мощных взрывов. Остаток до 100% — одна конечность.",29)
 	_slider("multi_percent","Несколько конечностей (%)","Если сумма трёх шансов выше 100%, они уменьшаются пропорционально.",43)
 	_slider("radius_percent","Радиус эффекта (%)","100 — обычный радиус. Влияет только на визуальный эффект, без изменения урона.",100,300,10)
-	_slider("dust_percent","Пыль на форме (%)","Интенсивность загрязнения ткани при новых повреждениях.",55)
+	_slider("absorption_percent","Пропитывание ткани (%)","Усиление крови у края повреждения. 0 — только штатная окраска.",70)
 	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
@@ -167,6 +167,7 @@ func _process(delta):
 	timer += delta
 	if (timer < 0.07 and hits.is_empty()) or api == null:
 		return
+	var timer_step = timer
 	timer = 0.0
 	if api.is_online_mp():
 		_clear()
@@ -188,6 +189,9 @@ func _process(delta):
 			_restore(id)
 		elif effects.has(id):
 			for e in effects[id]:
+				if e.layer and e.elapsed<5.0:
+					e.elapsed = minf(5.0,e.elapsed+timer_step)
+					e.layer.set_shader_parameter("progress",sqrt(e.elapsed/5.0))
 				if is_instance_valid(e.sk):
 					var at = _world(e.sk,e.idx)
 					var axis = _world(e.sk,e.tip)-at
@@ -224,38 +228,6 @@ func _surface(space,from,to):
 		ray.exclude = ignored
 	return {}
 
-func _mark(e,p,n):
-	if e.head or e.marks>=3 or n.y<0.6:
-		return
-	if e.marks and p.distance_to(e.last_mark)<0.12:
-		return
-	var stain = MeshInstance3D.new()
-	var st = SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var size = clampf(e.radius*0.8,0.035,0.11)/(1+e.marks*0.55)
-	var ring = []
-	for i in 16:
-		var a = TAU*i/16
-		ring.append(Vector3(cos(a)*1.3,0,sin(a))*size*rng.randf_range(0.66,1.15))
-	for i in 16:
-		st.add_vertex(Vector3.ZERO)
-		st.add_vertex(ring[(i+1)%16])
-		st.add_vertex(ring[i])
-	st.generate_normals()
-	stain.mesh = st.commit()
-	var mat = StandardMaterial3D.new()
-	mat.albedo_color = Color(0.24,0.035,0.028,0.72)
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.roughness = 0.63
-	stain.material_override = mat
-	stain.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	e.parts.add_child(stain)
-	e.stains.append(stain)
-	stain.global_position = p+n*0.004
-	stain.quaternion = Quaternion(Vector3.UP,n)
-	e.marks+=1
-	e.last_mark = p
-
 # FloorBody stays flat under shader craters. q_at increases towards the rim.
 # Estimate the downhill direction without treating the visual depth as a hole.
 func _inward(hit):
@@ -276,7 +248,7 @@ func _inward(hit):
 	var gradient = Vector3(map.q_at(p-x)-map.q_at(p+x),0,map.q_at(p-z)-map.q_at(p+z))
 	return (gradient*radius/0.32).limit_length(1.0)*smoothstep(0.0,0.28,q)*(1.0-smoothstep(0.72,1.0,q))
 
-# Only the first cut owns the rig adjustment and the contact pool.
+# Only the first cut owns the rig adjustment.
 func _contact(e):
 	if not is_instance_valid(e.sk) or e.age < e.next_contact:
 		return
@@ -287,9 +259,6 @@ func _contact(e):
 		return
 	var root = _world(e.sk,pivot)
 	if root.distance_to(e.last_root)>0.055 or e.age<2.8:
-		if is_instance_valid(e.pool):
-			e.pool.queue_free()
-			e.pool = null
 		e.last_root = root
 		e.next_contact = e.age + 0.35
 		return
@@ -313,70 +282,6 @@ func _contact(e):
 			e.sk.position = e.local_rest+next
 			root += change
 			e.last_root = root
-	var source = root + (_world(e.sk,e.idx).lerp(_world(e.sk,e.tip),e.fraction)-root).limit_length(0.26)
-	var hit = _surface(space,source+Vector3.UP*0.36,source-Vector3.UP*0.85)
-	var flow = Vector3.ZERO if hit.is_empty() else _inward(hit)
-	if is_instance_valid(e.pool):
-		if flow.distance_to(e.flow)<0.08 and not hit.is_empty() and hit.position.distance_to(e.anchor)<0.035 and hit.normal.dot(e.normal)>0.98 and e.refresh>e.age:
-			return
-		e.pool.queue_free()
-		e.pool = null
-	if hit.is_empty() or hit.normal.y<0.45: return
-	e.flow = flow
-	e.anchor = hit.position
-	e.normal = hit.normal
-	e.refresh = e.age+6.0
-	e.pool = _pool_mesh(space,e)
-
-func _pool_mesh(space,e):
-	var st = SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var slope = (Vector3.DOWN.slide(e.normal)+e.flow*0.58).limit_length(0.75)
-	var size = clampf(0.27+e.radius*1.6,0.32,0.54)
-	var rows = [[Vector3.ZERO]]
-	var count = 32
-	for t in [0.48,0.83,1.0]:
-		var row = []
-		for i in count:
-			var a = TAU*i/count
-			var wave = 1.0+0.13*sin(3*a+e.phase)+0.085*cos(7*a-e.phase)+0.06*sin(9*a)
-			var offset = (Vector3(cos(a),0,sin(a)*0.82)*wave+slope*0.85)*size*t
-			var probe = e.anchor+offset
-			var r = _surface(space,probe+Vector3.UP*0.48,probe-Vector3.UP*0.48)
-			var valid = not r.is_empty() and r.normal.y>0.42 and r.position.y-e.anchor.y<0.14
-			row.append(r.position-e.anchor if valid else null)
-		rows.append(row)
-	var colors = [Color("480806fa"),Color("490805ed"),Color("64110bbc"),Color("7c251900")]
-	var triangles = 0
-	for k in 3:
-		for i in count:
-			var j = (i+1)%count
-			var a = rows[k][i%rows[k].size()]
-			var b = rows[k][j%rows[k].size()]
-			var c = rows[k+1][i]
-			var d = rows[k+1][j]
-			if a==null or b==null or c==null or d==null: continue
-			if maxf(abs(a.y-c.y),maxf(abs(b.y-d.y),abs(c.y-d.y)))>0.19: continue
-			var verts = [a,d,c] if k==0 else [a,d,c,a,b,d]
-			for v in verts:
-				st.set_color(colors[k] if v==a or v==b else colors[k+1])
-				st.add_vertex(v)
-			triangles+=1
-	if triangles==0: return null
-	st.generate_normals()
-	var node = MeshInstance3D.new()
-	node.mesh = st.commit()
-	var mat = StandardMaterial3D.new()
-	mat.vertex_color_use_as_albedo = true
-	mat.vertex_color_is_srgb = true
-	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-	mat.roughness = 0.42
-	node.material_override = mat
-	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	e.parts.add_child(node)
-	node.global_position = e.anchor+Vector3.UP*0.009
-	return node
 
 func _physics_process(dt):
 	if get_tree().paused:
@@ -401,10 +306,6 @@ func _advance(e,dt):
 		var support = _surface(space,p+Vector3.UP*0.08,p-Vector3.UP*(h+0.12))
 		if not support.is_empty() and abs((p.y-support.position.y)*support.normal.y-h)<0.07:
 			return
-		for stain in e.stains:
-			if is_instance_valid(stain):
-				stain.queue_free()
-		e.stains.clear()
 		e.resting = false
 		e.age = 0.0
 		e.next_contact = 0.0
@@ -421,8 +322,6 @@ func _advance(e,dt):
 		var n = ground.normal
 		q.y = ground.position.y+h/maxf(n.y,0.55)
 		var speed = -e.vel.dot(n)
-		if speed>1.3 or e.marks>0:
-			_mark(e,ground.position,n)
 		var slide = e.vel.slide(n)
 		if speed<1.6 and e.age<3.0:
 			slide += _inward(ground)*dt*7.0
@@ -459,7 +358,8 @@ func _restore(id):
 			e.sk.position = e.local_rest
 		if is_instance_valid(e.body) and e.body.mesh == e.replace:
 			e.body.mesh = e.original
-			e.body.set_surface_override_material(0,e.override)
+		if is_instance_valid(e.body) and e.layer and e.body.material_overlay==e.layer:
+			e.body.material_overlay = e.previous_layer
 		if is_instance_valid(e.parts):
 			e.parts.queue_free()
 	effects.erase(id)
@@ -509,22 +409,36 @@ void fragment(){
 	mat.set_shader_parameter("moisture",wet)
 	return mat
 
-func _burst(parts):
-	for n in 7:
-		var chip = MeshInstance3D.new()
-		var shape = PrismMesh.new()
-		shape.size = Vector3(rng.randf_range(0.018,0.055),rng.randf_range(0.025,0.07),0.018)
-		chip.mesh = shape
-		var m = StandardMaterial3D.new()
-		m.albedo_color = Color("481812").lerp(Color("281813"),rng.randf())
-		chip.material_override = m
-		parts.add_child(chip)
-		var v = Vector3(rng.randf_range(-1,1),rng.randf_range(0.25,1.3),rng.randf_range(-1,1))
-		var tw = chip.create_tween()
-		tw.tween_method(func(t): chip.position = v*t-Vector3.UP*2.7*t*t,0.0,1.0,0.58)
-		tw.parallel().tween_property(chip,"rotation",v*9,0.58)
-		tw.parallel().tween_property(chip,"scale",Vector3.ZERO,0.24).set_delay(0.34)
-		tw.tween_callback(chip.queue_free)
+# Use the spare alpha channel of opaque uniforms for a local absorption mask.
+# Original albedo, lighting and game overlays remain in the base pass.
+var cloth_shader: Shader
+func _cloth(texture_map, strength):
+	if cloth_shader == null:
+		cloth_shader = Shader.new()
+		cloth_shader.code = """
+shader_type spatial;
+render_mode blend_mix, depth_draw_never;
+uniform sampler2D uniform_map : source_color, filter_linear_mipmap, repeat_enable;
+uniform float strength;
+uniform float progress = 0.0;
+void fragment() {
+	vec3 weave = texture(uniform_map, UV).rgb;
+	float lightness = dot(weave,vec3(0.299,0.587,0.114));
+	float mask = 1.0-COLOR.a;
+	float mottling = (lightness-0.18)*0.11+0.026*sin(UV.x*721.0)*sin(UV.y*613.0);
+	float wet = smoothstep(0.43-0.31*progress,0.94-0.21*progress,mask+mottling);
+	float core = smoothstep(0.55,0.95,mask);
+	vec3 dye = mix(vec3(0.23,0.016,0.010),vec3(0.145,0.005,0.003),core);
+	ALBEDO = dye*(0.39+1.35*lightness);
+	ROUGHNESS = mix(0.87,0.53,core*(1.0-0.55*progress));
+	ALPHA = strength*wet*(0.74+0.25*core)*smoothstep(0.0,0.18,mask);
+}
+"""
+	var layer = ShaderMaterial.new()
+	layer.shader = cloth_shader
+	layer.set_shader_parameter("uniform_map",texture_map)
+	layer.set_shader_parameter("strength",strength)
+	return layer
 
 func _wound(parent, radius, sign_y, seed_value, edges):
 	var st := SurfaceTool.new()
@@ -724,31 +638,38 @@ func _cut(id,unit,sk,variant):
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var uv = a[Mesh.ARRAY_TEX_UV]
-	# Preserve the previous cut on paired injuries. Never edit shared material resources.
+	var original = body.mesh
+	var material = body.get_active_material(0)
+	var layer = null
 	var stains := PackedColorArray()
-	var paired = not effects[id].is_empty() and a[Mesh.ARRAY_COLOR]!=null
-	if paired:
-		stains = a[Mesh.ARRAY_COLOR].duplicate()
-	else:
-		stains.resize(len(verts))
-		stains.fill(Color.WHITE)
-	var dust = _percent("dust_percent",55)*0.01
-	var winter = bool(unit.get("winter_kit"))
-	var tint = Color("cacecf") if winter else Color("ad8665")
-	var soot = clampf(float(hit.chance),0,1)
-	var phase = float(id%173)*0.37
-	for i in len(verts):
-		var pos = verts[i]
-		var coarse = sin(pos.x*8.3+phase+pos.y*3.1)*cos(pos.z*12.7-pos.y*6.2)
-		var grain = sin(pos.x*86.0+pos.z*43.0)*cos(pos.y*112.0+phase)
-		if not paired and dust>0:
-			var dirt = clampf(0.34+0.38*coarse+0.13*grain,0,1)
-			stains[i] = Color.WHITE.lerp(tint,dust*dirt*(0.65+0.35*soot))
-		if local[i]!=Vector3.ZERO:
-			var d = local[i].length()/maxf(length,0.16)
-			var intensity = smoothstep(0.0,0.35,0.57-d+0.11*coarse+0.048*grain)
-			var edge = Color("812015").lerp(Color("370d09"),clampf(intensity*0.52+soot*0.26+grain*0.14,0,1))
-			stains[i] = stains[i].lerp(edge,intensity)
+	var strength = _percent("absorption_percent",70)*0.01
+	var texture_map = null
+	if material is StandardMaterial3D and material.transparency==BaseMaterial3D.TRANSPARENCY_DISABLED and not material.vertex_color_use_as_albedo:
+		texture_map = material.albedo_texture
+	elif material is ShaderMaterial and material.shader and material.get_shader_parameter("albedo_tex") is Texture2D and not "COLOR" in material.shader.code:
+		texture_map = material.get_shader_parameter("albedo_tex")
+	var previous_layer = body.material_overlay
+	var available = previous_layer==null or (not effects[id].is_empty() and previous_layer==effects[id].back().layer)
+	if strength>0 and texture_map and available:
+		layer = _cloth(texture_map,strength)
+		if a[Mesh.ARRAY_COLOR]!=null:
+			stains = a[Mesh.ARRAY_COLOR].duplicate()
+		else:
+			stains.resize(len(verts))
+			stains.fill(Color.WHITE)
+		var paired = not effects[id].is_empty() and effects[id].back().layer!=null
+		var reach = clampf(length*0.80,0.14,0.34)
+		var phase = float(id%173)*0.37
+		for i in len(verts):
+			var alpha = stains[i].a if paired else 1.0
+			if local[i]!=Vector3.ZERO:
+				var pos = verts[i]
+				var grain = sin(pos.x*67.0+pos.z*43.0)*cos(pos.y*89.0+phase)
+				var radial = local[i].slide(axis).length()
+				var d = (abs(axis.dot(local[i]))+0.16*radial)/reach
+				alpha = minf(alpha,clampf(d+0.075*grain,0,1))
+			stains[i].a = alpha
+		a[Mesh.ARRAY_COLOR] = stains
 	var boundary := {}
 	var count = 0
 	var crown = -INF
@@ -772,7 +693,7 @@ func _cut(id,unit,sk,variant):
 			for i in [x,y,z]:
 				if uv!=null:
 					st.set_uv(uv[i])
-				st.set_color(stains[i])
+				if not stains.is_empty(): st.set_color(stains[i])
 				st.add_vertex(local[i])
 		else:
 			keep.append(x)
@@ -793,12 +714,6 @@ func _cut(id,unit,sk,variant):
 				seam.append([inv*local[pair[0]],inv*local[pair[1]]])
 	if seam.size()<3:
 		return
-	var original = body.mesh
-	var material = body.get_active_material(0)
-	if material is StandardMaterial3D:
-		material = material.duplicate()
-		material.vertex_color_use_as_albedo = true
-		a[Mesh.ARRAY_COLOR] = stains
 	a[Mesh.ARRAY_INDEX] = keep
 	var replace := ArrayMesh.new()
 	replace.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,a,[],{},original.surface_get_format(0) & 0x0ffff000)
@@ -812,6 +727,7 @@ func _cut(id,unit,sk,variant):
 	st.generate_normals()
 	limb.mesh = st.commit()
 	limb.material_override = material
+	limb.material_overlay = layer
 	parts.add_child(limb)
 	var cap := Node3D.new()
 	parts.add_child(cap)
@@ -841,13 +757,11 @@ func _cut(id,unit,sk,variant):
 	var impulse = mass_factor*(0.68+0.62*hit.chance)
 	var velocity = heading*rng.randf_range(2.4,3.8)*impulse+Vector3.UP*rng.randf_range(2.5,4.2)*impulse
 	if head:
-		_burst(parts)
 		limb.visible = unit.get("helmet_off")!=true
 	var spin_axis = (heading.cross(Vector3.UP)+Vector3.UP*rng.randf_range(-0.55,0.55)).normalized()
-	var part = {"stains":[],"center":limb.mesh.get_aabb().get_center(),"head":head,"marks":0,"last_mark":Vector3.ZERO,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
-	part.merge({"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF,"pool":null,"phase":float(id%61)*0.1})
-	part.override = body.get_surface_override_material(0)
+	var part = {"center":limb.mesh.get_aabb().get_center(),"head":head,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
+	part.merge({"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
 	effects[id].append(part)
 	body.mesh = replace
-	body.set_surface_override_material(0,material)
+	if layer: body.material_overlay = layer
 	api.log_info("split "+str([unit.name,hit.kind,variant,count,fraction]))
