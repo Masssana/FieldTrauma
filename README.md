@@ -10,15 +10,15 @@ Unofficial offline visual effects for Defilade. Contains graphic injury effects.
 
 To upgrade, replace the previous field_trauma folder. To remove, close the game and move it outside mods.
 
-## 0.9.0
+## 0.10.0
 
-A small pool forms near the wound after the body settles. Its feathered edges follow sampled ground surfaces. The game still draws its own blood effects.
+Defilade handles blood pools, drag trails and splashes. Field Trauma no longer adds dust or ground stains. It adds a local stain to compatible uniforms near new cuts. The color spreads over five seconds and follows the original fabric texture.
 
-The mod checks support under the torso and hips and adjusts the visible rig vertically. On maps with a crater field, pools and sliding fragments also follow the direction towards the crater center. Some craters have a flat collision floor, so bodies can still appear above the visible bottom. The mod leaves unit positions, damage and collisions alone.
+Set **Пропитывание ткани (%)** to adjust the tint for new effects. The default is 70%. Set it to 0 for the game's own coloring. Frayed edges remain adjustable separately.
+
+The mod still checks ground support under the torso and hips. Fragments can slide towards crater centers. Some craters have a flat collision floor, so bodies can appear above the visible bottom.
 
 ## Settings
-
-Clothing dust and frayed edges controls apply to future effects. Dust defaults to 55% and fraying to 65%. The shader varies surface roughness. Multiple cuts retain earlier vertex colors.
 
 Existing controls set the overall chance multiplier, torso, head and multiple limb weights, and visual radius. They do not change game damage. The mod associates deaths with nearby recent explosions, so attribution can be imperfect.
 
