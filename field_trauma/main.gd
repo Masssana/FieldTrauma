@@ -140,7 +140,9 @@ func _mod_init(a):
 	_slider("head_percent","Повреждение головы (%)","Для мощных взрывов. Остаток до 100% — одна конечность.",29)
 	_slider("multi_percent","Несколько конечностей (%)","Если сумма трёх шансов выше 100%, они уменьшаются пропорционально.",43)
 	_slider("radius_percent","Радиус эффекта (%)","100 — обычный радиус. Влияет только на визуальный эффект, без изменения урона.",100,300,10)
-	_slider("absorption_percent","Пропитывание ткани (%)","Усиление крови у края повреждения. 0 — только штатная окраска.",70)
+	api.register_setting("absorption_enabled",{"type":"bool","label":"Пропитывание ткани",
+		"description":"Отключите для штатной окраски формы. Повреждения и выбранный процент сохраняются.","default":true})
+	_slider("absorption_percent","Интенсивность пропитывания (%)","Усиление крови у края повреждения. 0 — только штатная окраска.",70)
 	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
@@ -162,6 +164,11 @@ func _track(unit):
 		if not previous.has(key) and unit.is_inside_tree():
 			previous[key] = {"dead":unit.get("dead")==true,"pos":unit.global_position}
 
+func _absorption():
+	if not api.get_setting("absorption_enabled",true):
+		return 0.0
+	return _percent("absorption_percent",70)*0.01
+
 func _process(delta):
 	clock += delta
 	timer += delta
@@ -174,6 +181,7 @@ func _process(delta):
 		return
 	for unit in api.get_soldiers():
 		_track(unit)
+	var absorption = _absorption()
 	for id in tracked.keys():
 		var unit = tracked[id]
 		if not is_instance_valid(unit) or not unit.is_inside_tree():
@@ -189,6 +197,9 @@ func _process(delta):
 			_restore(id)
 		elif effects.has(id):
 			for e in effects[id]:
+				if e.layer and e.strength!=absorption:
+					e.strength = absorption
+					e.layer.set_shader_parameter("strength",absorption)
 				if e.layer and e.elapsed<5.0:
 					e.elapsed = minf(5.0,e.elapsed+timer_step)
 					e.layer.set_shader_parameter("progress",sqrt(e.elapsed/5.0))
@@ -428,10 +439,13 @@ void fragment() {
 	float mottling = (lightness-0.18)*0.11+0.026*sin(UV.x*721.0)*sin(UV.y*613.0);
 	float wet = smoothstep(0.43-0.31*progress,0.94-0.21*progress,mask+mottling);
 	float core = smoothstep(0.55,0.95,mask);
-	vec3 dye = mix(vec3(0.23,0.016,0.010),vec3(0.145,0.005,0.003),core);
-	ALBEDO = dye*(0.39+1.35*lightness);
+	// Reduce white bleed-through on bright cloth while retaining the pattern.
+	float pale = smoothstep(0.12,0.62,lightness);
+	vec3 dye = mix(vec3(0.158,0.010,0.006),vec3(0.086,0.003,0.002),core);
+	ALBEDO = dye*(0.52+0.65*sqrt(lightness));
 	ROUGHNESS = mix(0.87,0.53,core*(1.0-0.55*progress));
-	ALPHA = strength*wet*(0.74+0.25*core)*smoothstep(0.0,0.18,mask);
+	float coverage = strength*wet*(0.78+0.22*core)*smoothstep(0.0,0.18,mask);
+	ALPHA = 1.0-pow(1.0-clamp(coverage,0.0,1.0),1.0+2.6*pale);
 }
 """
 	var layer = ShaderMaterial.new()
@@ -642,7 +656,7 @@ func _cut(id,unit,sk,variant):
 	var material = body.get_active_material(0)
 	var layer = null
 	var stains := PackedColorArray()
-	var strength = _percent("absorption_percent",70)*0.01
+	var strength = _absorption()
 	var texture_map = null
 	if material is StandardMaterial3D and material.transparency==BaseMaterial3D.TRANSPARENCY_DISABLED and not material.vertex_color_use_as_albedo:
 		texture_map = material.albedo_texture
@@ -650,7 +664,7 @@ func _cut(id,unit,sk,variant):
 		texture_map = material.get_shader_parameter("albedo_tex")
 	var previous_layer = body.material_overlay
 	var available = previous_layer==null or (not effects[id].is_empty() and previous_layer==effects[id].back().layer)
-	if strength>0 and texture_map and available:
+	if texture_map and available:
 		layer = _cloth(texture_map,strength)
 		if a[Mesh.ARRAY_COLOR]!=null:
 			stains = a[Mesh.ARRAY_COLOR].duplicate()
@@ -760,7 +774,7 @@ func _cut(id,unit,sk,variant):
 		limb.visible = unit.get("helmet_off")!=true
 	var spin_axis = (heading.cross(Vector3.UP)+Vector3.UP*rng.randf_range(-0.55,0.55)).normalized()
 	var part = {"center":limb.mesh.get_aabb().get_center(),"head":head,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
-	part.merge({"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
+	part.merge({"strength":strength,"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
 	effects[id].append(part)
 	body.mesh = replace
 	if layer: body.material_overlay = layer
