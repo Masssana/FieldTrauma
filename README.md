@@ -10,7 +10,11 @@ Unofficial offline visual effects for Defilade. Contains graphic injury effects.
 
 To upgrade, replace the previous field_trauma folder. To remove, close the game and move it outside mods.
 
-## 0.11.0
+## 0.12.0
+
+Upper-leg and upper-arm cuts now follow bone weights through bent knees and elbows. The mod filters distant edges before closing a limb cut, adds shorter folds and keeps the rim aligned with the rotating bone. Results depend on the uniform mesh and pose.
+
+## Settings
 
 Defilade handles blood pools, drag trails and splashes. Field Trauma no longer adds dust or ground stains. It adds a local stain to compatible uniforms near new cuts. The color spreads over five seconds and follows the original fabric texture.
 
