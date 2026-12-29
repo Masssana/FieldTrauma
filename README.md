@@ -10,22 +10,16 @@ Unofficial offline visual effects for Defilade. Contains graphic injury effects.
 
 To upgrade, replace the previous field_trauma folder. To remove, close the game and move it outside mods.
 
-## 0.12.0
+## 0.13.0
 
-Upper-leg and upper-arm cuts now follow bone weights through bent knees and elbows. The mod filters distant edges before closing a limb cut, adds shorter folds and keeps the rim aligned with the rotating bone. Results depend on the uniform mesh and pose.
+Cuts now split triangles along the edge where the rig supports it. The two sides share intersection points. The mod also follows the head bone and handles separate collar meshes and missing helmets.
 
-## Settings
+Defilade controls uniform coloring, pools, drag trails and splashes. Field Trauma only adds short contact marks as detached limbs hit or slide over the ground. The cloth absorption settings were removed.
 
-Defilade handles blood pools, drag trails and splashes. Field Trauma no longer adds dust or ground stains. It adds a local stain to compatible uniforms near new cuts. The color spreads over five seconds and follows the original fabric texture.
-
-Light fabric now takes a deeper red tint. Dark camouflage keeps more of its original shading.
-
-Turn **Пропитывание ткани** off for vanilla uniform coloring while keeping dismemberment. The switch also affects existing stains from this mod. **Интенсивность пропитывания (%)** sets the strength (default 70%). Turning the effect back on restores your chosen percentage. Frayed edges remain adjustable separately.
-
-The mod still checks ground support under the torso and hips. Fragments can slide towards crater centers. Some craters have a flat collision floor, so bodies can appear above the visible bottom.
+The mod checks ground support under the torso and hips. Some craters have a flat collision floor, so bodies can appear above the visible bottom.
 
 ## Settings
 
-Existing controls set the overall chance multiplier, torso, head and multiple limb weights, and visual radius. They do not change game damage. The mod associates deaths with nearby recent explosions, so attribution can be imperfect.
+Head damage is limited to eligible close, heavy explosions. Head, torso and multiple-limb weights compete. When their sum exceeds 100, they are normalized. Fraying and visual radius are adjustable. Settings do not change game damage. Attribution to nearby explosions can be imperfect.
 
 Tested on macOS with DefiladeSE 1.3.0. Appearance depends on the soldier rig. No game assets are bundled.
