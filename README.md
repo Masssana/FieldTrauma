@@ -20,6 +20,8 @@ The mod checks ground support under the torso and hips. Some craters have a flat
 
 ## Settings
 
+In 0.14.0, shell explosions within 1.35 m at default radius can split several clothed parts. The game reports proximity, so a close miss can count too. The multiple-limb slider also controls the chance of extra cuts on head and torso outcomes in this zone. Set it to zero to disable combinations. Detached pieces use the soldier’s original uniform.
+
 Head damage is limited to eligible close, heavy explosions. Head, torso and multiple-limb weights compete. When their sum exceeds 100, they are normalized. Fraying and visual radius are adjustable. Settings do not change game damage. Attribution to nearby explosions can be imperfect.
 
 Tested on macOS with DefiladeSE 1.3.0. Appearance depends on the soldier rig. No game assets are bundled.
