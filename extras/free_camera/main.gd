@@ -37,11 +37,15 @@ func _start():
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 
 func _input(event):
-	if event is InputEventKey and event.pressed and not event.echo and event.keycode==KEY_F6:
-		if camera: _stop()
-		elif not get_viewport().gui_get_focus_owner() is LineEdit: _start()
-		get_viewport().set_input_as_handled()
-		return
+	if event is InputEventKey and event.pressed and not event.echo:
+		var toggle = event.keycode==KEY_F6 or event.physical_keycode==KEY_V
+		if toggle and not (event.ctrl_pressed or event.meta_pressed or event.alt_pressed or event.shift_pressed):
+			var focus = get_viewport().gui_get_focus_owner()
+			if not camera and (focus is LineEdit or focus is TextEdit): return
+			if camera: _stop()
+			else: _start()
+			get_viewport().set_input_as_handled()
+			return
 	if not camera: return
 	if event is InputEventMouseMotion:
 		camera.rotation.y -= event.relative.x*0.002
