@@ -268,15 +268,21 @@ func _contact(e):
 		var idx = e.sk.find_bone(name)
 		if idx < 0: continue
 		var point = _world(e.sk,idx)
-		var floor_hit = _surface(space,point+Vector3.UP*0.42,point-Vector3.UP*0.78)
+		var floor_hit = _surface(space,point+Vector3.UP*0.42,point-Vector3.UP*0.95)
 		if floor_hit.is_empty() or floor_hit.normal.y<0.48: continue
 		heights.append(floor_hit.position.y+0.12-point.y)
 	if heights.size()>=3 and e.sk.position.is_equal_approx(e.local_rest+e.shift):
 		heights.sort()
 		var delta_y = heights[heights.size()/2]
+		# Only descend farther on consistent support, never through a ledge.
+		var lower = minf(-0.28,(e.sk.get_parent_node_3d().global_basis*e.shift).y)
+		if heights.back() < -0.025 and heights.back()-heights.front()<0.18:
+			lower = -0.48
+			delta_y = maxf(delta_y,heights.back())
 		if abs(delta_y)>0.025:
 			var parent_basis = e.sk.get_parent_node_3d().global_basis
-			var total = clampf((parent_basis*e.shift).y+delta_y,-0.28,0.18)
+			var total = clampf((parent_basis*e.shift).y+delta_y,lower,0.18)
+			total = move_toward((parent_basis*e.shift).y,total,0.085)
 			var next = parent_basis.inverse()*(Vector3.UP*total)
 			var change = parent_basis*(next-e.shift)
 			e.shift = next
@@ -524,8 +530,9 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 		if threads<18 and wear>1.0-fray and a.distance_to(b)>0.002:
 			var root = a.lerp(b,0.42)
 			var tip = root.lerp(center,0.12)+depth*fray*(0.035+0.065*wear)
-			var strand = (b-a).normalized()*minf(0.004,radius*0.04)
-			var end = tip+strand*0.42
+			var strand = (b-a).normalized()*minf(a.distance_to(b)*0.36,radius*0.045)
+			tip = root+(tip-root).limit_length(strand.length()*2.2)
+			var end = tip+strand*0.85
 			for v in [root-strand,root+strand,tip,root+strand,end,tip]:
 				st.set_color(Color("56382b") if v!=tip else Color("987759"))
 				st.add_vertex(v)
@@ -688,6 +695,7 @@ func _intersection(ctx, i, j):
 func _clip_face(ctx, tri, keep, st, seam):
 	var inside = []
 	var outside = []
+	var cross_uv = []
 	var cross_points = []
 	for n in 3:
 		var i = tri[n]
@@ -699,8 +707,11 @@ func _clip_face(ctx, tri, keep, st, seam):
 			inside.append(at)
 			outside.append(at)
 			cross_points.append(ctx.rotation*ctx.local[at])
+			if ctx.arrays[Mesh.ARRAY_TEX_UV]!=null:
+				cross_uv.append(ctx.arrays[Mesh.ARRAY_TEX_UV][at])
 	if cross_points[0].distance_squared_to(cross_points[1])>0.0000001:
 		seam.append(cross_points)
+		if cross_uv.size()==2: ctx.fabric.append([cross_points,cross_uv])
 	for n in range(1,inside.size()-1):
 		keep.append(inside[0])
 		keep.append(inside[n])
@@ -711,6 +722,42 @@ func _clip_face(ctx, tri, keep, st, seam):
 		for i in [outside[0],outside[n],outside[n+1]]:
 			if uv!=null: st.set_uv(uv[i])
 			st.add_vertex(ctx.local[i])
+
+# Fold short strips sampled along the real UV seam. No new skin weights.
+func _cloth(parent, fabric, material, radius, phase, direction):
+	var fray = _percent("fray_percent",65)*0.01
+	if fray<=0 or not material: return
+	var st = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var count = 0
+	for entry in fabric:
+		var a = entry[0][0]
+		var b = entry[0][1]
+		var width = a.distance_to(b)
+		if width<0.004 or width>radius*0.9: continue
+		var wave = sin(phase+atan2(a.z,a.x)*5.0+cos(a.z*58.0))
+		if wave < -0.58: continue
+		var grain = sin(a.x*161.0+a.z*143.0+phase)
+		var size = minf(width*0.92,radius*0.20)*fray*(0.84+0.38*grain)
+		var fold = (Vector3.UP*direction-a.slide(Vector3.UP).normalized()*0.38)*size
+		var middle = a.lerp(b,0.5)+fold*(0.62+0.22*wave)
+		var points = [a,b,a.lerp(b,0.09)+fold,b.lerp(a,0.10)+fold*(0.68-0.21*grain),middle]
+		var u = entry[1][0]
+		var v = entry[1][1]
+		var offset = (v-u).orthogonal()*minf(size/width,0.45)
+		var coords = [u,v,u+offset,v+offset,u.lerp(v,0.5)+offset*0.65]
+		for i in [0,1,4,0,4,2,4,1,3,4,1,0,2,4,0,3,1,4]:
+			st.set_uv(coords[i])
+			st.add_vertex(points[i])
+		count+=1
+		if count>=64: break
+	if count==0: return
+	st.generate_normals()
+	st.generate_tangents()
+	var strip = MeshInstance3D.new()
+	strip.mesh = st.commit()
+	strip.material_override = material
+	parent.add_child(strip)
 
 func _cut(id,unit,sk,variant):
 	var body = sk.find_child("Body",true,false)
@@ -771,6 +818,8 @@ func _cut(id,unit,sk,variant):
 	local.resize(len(verts))
 	var distances := PackedFloat32Array()
 	distances.resize(len(verts))
+	var phase = float((id+idx*31)%997)*0.13
+	var amplitude = minf(0.009,length*0.024)
 	var eligible := PackedByteArray()
 	eligible.resize(len(verts))
 	for i in len(verts):
@@ -789,7 +838,9 @@ func _cut(id,unit,sk,variant):
 				v += (transforms[bones[k+j]]*verts[i])*weights[k+j]
 		local[i] = v-cut
 		# A folded knee or elbow can put distal bones behind the cut plane.
-		var edge = minf(0.006,length*0.018)*sin(local[i].x*63.0+local[i].z*31.0)
+		var p = local[i]
+		var wave = sin(p.x*53.0+p.z*31.0+phase)
+		var edge = amplitude*(0.68*wave+0.32*sin(p.y*69.0-p.z*47.0-phase))
 		distances[i] = axis.dot(local[i])-edge
 		if head:
 			if beyond>=0.42 or (amount>=0.32 and distances[i]>0): eligible[i]=1
@@ -816,7 +867,7 @@ func _cut(id,unit,sk,variant):
 	var can_clip = bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
 	var ctx = {}
 	if can_clip:
-		ctx = {"limit":length*0.252 if joint else 0.0,"cache":{},"local":local,"distance":distances,"arrays":a,"rotation":inv,"side":eligible,"stride":stride,"bind_index":bind,
+		ctx = {"fabric":[],"limit":length*0.252 if joint else 0.0,"cache":{},"local":local,"distance":distances,"arrays":a,"rotation":inv,"side":eligible,"stride":stride,"bind_index":bind,
 			"inverse":transforms[bind].affine_inverse()*Transform3D(Basis.IDENTITY,cut)}
 	var boundary := {}
 	var count = 0
@@ -869,7 +920,7 @@ func _cut(id,unit,sk,variant):
 	var detached_seam = seam.duplicate()
 	var rim := {}
 	var to_mesh = Transform3D.IDENTITY
-	var lock_rim = joint and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
+	var lock_rim = (joint or torso) and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
 	if lock_rim:
 		to_mesh = transforms[bind].affine_inverse()*Transform3D(Basis.IDENTITY,cut)
 	for k in range(0,keep.size(),3):
@@ -881,7 +932,7 @@ func _cut(id,unit,sk,variant):
 			continue
 		if lock_rim:
 			for i in [x,y,z]:
-				if eligible[i] and not rim.has(i):
+				if eligible[i] and not rim.has(i) and (not torso or local[i].length()<0.235):
 					rim[i] = inv*_trim(i,local[i],axis,radius,verts,weights,bones,stride,bind,to_mesh)
 		for pair in [[x,y],[y,z],[z,x]]:
 			if boundary.has(Vector2i(mini(pair[0],pair[1]),maxi(pair[0],pair[1]))):
@@ -889,11 +940,11 @@ func _cut(id,unit,sk,variant):
 				var v = inv*local[pair[1]]
 				# Exclude remote clothing islands and long bridges from the cap.
 				if torso:
-					if maxf(abs(u.y),abs(v.y))>radius*0.52: continue
+					if maxf(abs(u.y),abs(v.y))>radius*0.38: continue
 					if maxf(u.length(),v.length())>radius*1.48 or u.distance_to(v)>radius: continue
 				else:
 					var bound = maxf(radius*1.95,0.10)
-					if maxf(u.length(),v.length())>bound or abs(u.y)>radius or abs(v.y)>radius: continue
+					if maxf(u.length(),v.length())>bound or maxf(abs(u.y),abs(v.y))>radius*0.48: continue
 					if u.distance_to(v)>radius*1.5: continue
 				if u.distance_squared_to(v)<0.00000001: continue
 				detached_seam.append([u,v])
@@ -943,6 +994,9 @@ func _cut(id,unit,sk,variant):
 	_wound(cap,radius,1,id,seam,joint or torso)
 	if not head:
 		_wound(other,radius,-1,id+1,detached_seam,joint or torso)
+	if can_clip and not head:
+		_cloth(cap,ctx.fabric,material,radius,phase,1.0)
+		_cloth(other,ctx.fabric,material,radius,phase,-1.0)
 	if torso:
 		_folds(cap,radius)
 	var side = Vector3(axis.z,0,-axis.x).normalized()
