@@ -140,9 +140,6 @@ func _mod_init(a):
 	_slider("head_percent","Повреждение головы (%)","Для мощных взрывов. Остаток до 100% — одна конечность.",29)
 	_slider("multi_percent","Несколько конечностей (%)","Если сумма трёх шансов выше 100%, они уменьшаются пропорционально.",43)
 	_slider("radius_percent","Радиус эффекта (%)","100 — обычный радиус. Влияет только на визуальный эффект, без изменения урона.",100,300,10)
-	api.register_setting("absorption_enabled",{"type":"bool","label":"Пропитывание ткани",
-		"description":"Отключите для штатной окраски формы. Повреждения и выбранный процент сохраняются.","default":true})
-	_slider("absorption_percent","Интенсивность пропитывания (%)","Усиление крови у края повреждения. 0 — только штатная окраска.",70)
 	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
@@ -164,24 +161,17 @@ func _track(unit):
 		if not previous.has(key) and unit.is_inside_tree():
 			previous[key] = {"dead":unit.get("dead")==true,"pos":unit.global_position}
 
-func _absorption():
-	if not api.get_setting("absorption_enabled",true):
-		return 0.0
-	return _percent("absorption_percent",70)*0.01
-
 func _process(delta):
 	clock += delta
 	timer += delta
 	if (timer < 0.07 and hits.is_empty()) or api == null:
 		return
-	var timer_step = timer
 	timer = 0.0
 	if api.is_online_mp():
 		_clear()
 		return
 	for unit in api.get_soldiers():
 		_track(unit)
-	var absorption = _absorption()
 	for id in tracked.keys():
 		var unit = tracked[id]
 		if not is_instance_valid(unit) or not unit.is_inside_tree():
@@ -197,12 +187,8 @@ func _process(delta):
 			_restore(id)
 		elif effects.has(id):
 			for e in effects[id]:
-				if e.layer and e.strength!=absorption:
-					e.strength = absorption
-					e.layer.set_shader_parameter("strength",absorption)
-				if e.layer and e.elapsed<5.0:
-					e.elapsed = minf(5.0,e.elapsed+timer_step)
-					e.layer.set_shader_parameter("progress",sqrt(e.elapsed/5.0))
+				if e.head and unit.get("helmet_off")==true and is_instance_valid(e.limb):
+					e.limb.visible = false
 				if is_instance_valid(e.sk):
 					var at = _world(e.sk,e.idx)
 					var axis = _world(e.sk,e.tip)-at
@@ -305,6 +291,40 @@ func _physics_process(dt):
 				continue
 			_advance(e,minf(dt,0.06))
 
+# A short contact smear, owned and cleaned up with the detached part.
+func _smear(e, ground, slide):
+	if e.head or e.torso or e.marks>=3 or slide.length()<0.35: return
+	var p = ground.position
+	if e.marks>0 and p.distance_to(e.last_mark)<0.11: return
+	var n = ground.normal
+	var dir = slide.normalized()
+	var side = n.cross(dir)
+	var width = clampf(e.radius*0.47,0.018,0.05)/(1.0+e.marks*0.35)
+	var span = minf(0.13,slide.length()*0.033+width)
+	var st = SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	for i in 12:
+		st.set_color(Color(0.23,0.028,0.018,0.7))
+		st.add_vertex(Vector3.ZERO)
+		st.set_color(Color(0.24,0.035,0.022,0.0))
+		for j in [i,i+1]:
+			var a = TAU*j/12.0
+			st.add_vertex(dir*span*cos(a)+side*width*sin(a)*(1.0+0.16*sin(a*5.0)))
+	st.generate_normals()
+	var mark = MeshInstance3D.new()
+	mark.mesh = st.commit()
+	var mat = StandardMaterial3D.new()
+	mat.vertex_color_use_as_albedo = true
+	mat.vertex_color_is_srgb = true
+	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+	mark.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mark.material_override = mat
+	e.parts.add_child(mark)
+	mark.global_position = p+n*0.005
+	e.last_mark = p
+	e.marks+=1
+
 func _advance(e,dt):
 	e.age += dt
 	if e.resting and e.age<e.check:
@@ -335,6 +355,7 @@ func _advance(e,dt):
 		q.y = ground.position.y+h/maxf(n.y,0.55)
 		var speed = -e.vel.dot(n)
 		var slide = e.vel.slide(n)
+		_smear(e,ground,slide)
 		if speed<1.6 and e.age<3.0:
 			slide += _inward(ground)*dt*7.0
 		var drag = 0.46
@@ -370,8 +391,6 @@ func _restore(id):
 			e.sk.position = e.local_rest
 		if is_instance_valid(e.body) and e.body.mesh == e.replace:
 			e.body.mesh = e.original
-		if is_instance_valid(e.body) and e.layer and e.body.material_overlay==e.layer:
-			e.body.material_overlay = e.previous_layer
 		if is_instance_valid(e.parts):
 			e.parts.queue_free()
 	effects.erase(id)
@@ -421,40 +440,6 @@ void fragment(){
 	mat.set_shader_parameter("moisture",wet)
 	return mat
 
-# Use the spare alpha channel of opaque uniforms for a local absorption mask.
-# Original albedo, lighting and game overlays remain in the base pass.
-var cloth_shader: Shader
-func _cloth(texture_map, strength):
-	if cloth_shader == null:
-		cloth_shader = Shader.new()
-		cloth_shader.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_never;
-uniform sampler2D uniform_map : source_color, filter_linear_mipmap, repeat_enable;
-uniform float strength;
-uniform float progress = 0.0;
-void fragment() {
-	vec3 weave = texture(uniform_map, UV).rgb;
-	float lightness = dot(weave,vec3(0.299,0.587,0.114));
-	float mask = 1.0-COLOR.a;
-	float mottling = (lightness-0.18)*0.11+0.026*sin(UV.x*721.0)*sin(UV.y*613.0);
-	float wet = smoothstep(0.43-0.31*progress,0.94-0.21*progress,mask+mottling);
-	float core = smoothstep(0.55,0.95,mask);
-	// Reduce white bleed-through on bright cloth while retaining the pattern.
-	float pale = smoothstep(0.12,0.62,lightness);
-	vec3 dye = mix(vec3(0.158,0.010,0.006),vec3(0.086,0.003,0.002),core);
-	ALBEDO = dye*(0.52+0.65*sqrt(lightness));
-	ROUGHNESS = mix(0.87,0.53,core*(1.0-0.55*progress));
-	float coverage = strength*wet*(0.78+0.22*core)*smoothstep(0.0,0.18,mask);
-	ALPHA = 1.0-pow(1.0-clamp(coverage,0.0,1.0),1.0+2.6*pale);
-}
-"""
-	var layer = ShaderMaterial.new()
-	layer.shader = cloth_shader
-	layer.set_shader_parameter("uniform_map",texture_map)
-	layer.set_shader_parameter("strength",strength)
-	return layer
-
 # UV splits can leave open arcs between triangles with different vertex IDs.
 # Back the rim with a recessed, tapered sleeve fitted to the median girth.
 func _backing(st, edges, center, depth, radius, phase):
@@ -500,21 +485,26 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 	if joint:
 		_backing(st,edges,center,depth,radius,phase)
 	var threads = 0
+	var segments = []
 	for pair in edges:
+		var steps = clampi(ceili(pair[0].distance_to(pair[1])/maxf(0.012,radius*0.28)),1,10)
+		for j in steps:
+			segments.append([pair[0].lerp(pair[1],float(j)/steps),pair[0].lerp(pair[1],float(j+1)/steps)])
+	for pair in segments:
 		var a = pair[0]
 		var b = pair[1]
 		var inner := []
 		for v in pair:
 			var noise = sin(v.x/radius*11.0+seed_value%23)*cos(v.z/radius*9.0)
-			inner.append(center.lerp(v,0.73+noise*0.065)+depth*(0.045+noise*0.115))
+			inner.append(center.lerp(v,0.78+noise*0.035)+depth*(0.015+noise*0.035))
 		var c = inner[0]
 		var d = inner[1]
-		var mid = center-depth*0.18
-		var m = mid.lerp(c,0.48)+depth*0.05*sin(c.x*51.0)
-		var n = mid.lerp(d,0.48)+depth*0.05*sin(d.x*51.0)
+		var mid = center-depth*0.10
+		var m = mid.lerp(c,0.48)+depth*0.022*sin(c.x*51.0)
+		var n = mid.lerp(d,0.48)+depth*0.022*sin(d.x*51.0)
 		for v in [a,b,c,b,d,c,c,d,m,d,n,m,m,n,mid]:
 			var edge = v==a or v==b
-			var tone = 0.5+0.5*sin((v.x+v.z)*26.0/radius)
+			var tone = 0.46+0.22*sin((v.x+v.z)*8.0/radius)+0.13*cos(v.z*17.0/radius)
 			st.set_color(Color("33100e") if edge else Color("480e0b").lerp(Color("902c21"),tone))
 			st.add_vertex(v)
 		# Fold a narrow, irregular rim inward from the actual garment edge.
@@ -525,19 +515,26 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 		var wear = sin(phase+33.0*a.x/radius+19.0*a.z/radius)
 		if threads<18 and wear>1.0-fray and a.distance_to(b)>0.002:
 			var root = a.lerp(b,0.42)
-			var tip = root.lerp(center,0.12)+depth*fray*(0.08+0.16*wear)
+			var tip = root.lerp(center,0.12)+depth*fray*(0.035+0.065*wear)
 			var strand = (b-a).normalized()*minf(0.004,radius*0.04)
 			for v in [root-strand,root+strand,tip]:
 				st.set_color(Color("56382b") if v!=tip else Color("987759"))
 				st.add_vertex(v)
 			threads+=1
-		if abs(sin(a.x/radius*47.0))>0.94:
-			for v in [c,d,c.lerp(center,0.38)+depth*0.29]:
-				st.set_color(Color("581412"))
-				st.add_vertex(v)
+	# Give adjacent fill triangles a continuous normal field at shared positions.
 	st.generate_normals()
+	var data = st.commit_to_arrays()
+	var normals = data[Mesh.ARRAY_NORMAL]
+	var points = data[Mesh.ARRAY_VERTEX]
+	for i in points.size():
+		var radial = (points[i]-center).slide(Vector3.UP)/radius
+		var normal = (Vector3.UP*sign_y+radial*0.55).normalized()
+		if normals[i].dot(normal)<0.0: normal = -normal
+		normals[i] = normals[i].lerp(normal,0.82).normalized()
+	data[Mesh.ARRAY_NORMAL] = normals
 	var node := MeshInstance3D.new()
-	node.mesh = st.commit()
+	node.mesh = ArrayMesh.new()
+	node.mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES,data)
 	node.material_override = _material(0.37)
 	parent.add_child(node)
 
@@ -622,12 +619,75 @@ func _trim(i, p, axis, radius, verts, weights, bones, stride, bind, to_mesh):
 	var radial = p-axis*height
 	if radial.length()>radius*1.95 or abs(height)>radius*1.45: return p
 	var limit = radius*(0.12+0.055*sin(radial.x*71.0+radial.z*49.0))
-	var fixed = radial.limit_length(radius*1.25)+axis*clampf(height,-limit,limit)
+	var fixed = radial.limit_length(radius*1.20)+axis*clampf(height,-limit,limit)
 	verts[i] = to_mesh*fixed
 	for j in stride:
 		weights[i*stride+j] = 1.0 if j==0 else 0.0
 		bones[i*stride+j] = bind
 	return fixed
+
+# A shared edge gets the same intersection on both sides. Interpolate the
+# original vertex streams, including optional custom channels used by Defilade.
+func _intersection(ctx, i, j):
+	var key = Vector2i(mini(i,j),maxi(i,j))
+	if ctx.cache.has(key): return ctx.cache[key]
+	var da = ctx.distance[i]
+	var db = ctx.distance[j]
+	var t = clampf(da/(da-db),0.002,0.998) if abs(da-db)>0.00001 else 0.5
+	var p = ctx.local[i].lerp(ctx.local[j],t)
+	# Equipment and fabric can occupy different shells. Keep distant
+	# intersections out of the soft rim on both halves of a cut.
+	if ctx.limit>0.0:
+		p = p.limit_length(ctx.limit)
+	var index = ctx.local.size()
+	ctx.cache[key] = index
+	ctx.local.append(p)
+	var a = ctx.arrays
+	a[Mesh.ARRAY_VERTEX].append(ctx.inverse*p)
+	for slot in [Mesh.ARRAY_NORMAL,Mesh.ARRAY_COLOR,Mesh.ARRAY_TEX_UV,Mesh.ARRAY_TEX_UV2]:
+		var data = a[slot]
+		if data!=null:
+			var value = data[i].lerp(data[j],t)
+			data.append(value.normalized() if slot==Mesh.ARRAY_NORMAL else value)
+	for slot in [Mesh.ARRAY_TANGENT,Mesh.ARRAY_CUSTOM0,Mesh.ARRAY_CUSTOM1,Mesh.ARRAY_CUSTOM2,Mesh.ARRAY_CUSTOM3]:
+		var data = a[slot]
+		if data==null: continue
+		var width = int(data.size()/index)
+		for k in width:
+			var x = data[i*width+k]
+			var y = data[j*width+k]
+			data.append(lerpf(x,y,t) if data is PackedFloat32Array and (slot!=Mesh.ARRAY_TANGENT or k<3) else (x if t<0.5 else y))
+	for k in ctx.stride:
+		a[Mesh.ARRAY_BONES].append(ctx.bind_index)
+		a[Mesh.ARRAY_WEIGHTS].append(1.0 if k==0 else 0.0)
+	return index
+
+func _clip_face(ctx, tri, keep, st, seam):
+	var inside = []
+	var outside = []
+	var cross_points = []
+	for n in 3:
+		var i = tri[n]
+		var j = tri[(n+1)%3]
+		if ctx.side[i]: outside.append(i)
+		else: inside.append(i)
+		if ctx.side[i]!=ctx.side[j]:
+			var at = _intersection(ctx,i,j)
+			inside.append(at)
+			outside.append(at)
+			cross_points.append(ctx.rotation*ctx.local[at])
+	if cross_points[0].distance_squared_to(cross_points[1])>0.0000001:
+		seam.append(cross_points)
+	for n in range(1,inside.size()-1):
+		keep.append(inside[0])
+		keep.append(inside[n])
+		keep.append(inside[n+1])
+	if st==null: return
+	var uv = ctx.arrays[Mesh.ARRAY_TEX_UV]
+	for n in range(1,outside.size()-1):
+		for i in [outside[0],outside[n],outside[n+1]]:
+			if uv!=null: st.set_uv(uv[i])
+			st.add_vertex(ctx.local[i])
 
 func _cut(id,unit,sk,variant):
 	var body = sk.find_child("Body",true,false)
@@ -644,6 +704,7 @@ func _cut(id,unit,sk,variant):
 	if idx < 0 or sk.get_bone_children(idx).is_empty():
 		return
 	var tip = sk.get_bone_children(idx)[0]
+	if head and sk.find_bone("Head")>=0: tip=sk.find_bone("Head")
 	var start = _world(sk,idx)
 	var axis = _world(sk,tip)-start
 	var length = axis.length()
@@ -685,6 +746,8 @@ func _cut(id,unit,sk,variant):
 		transforms.append(sk.global_transform*sk.get_bone_global_pose(bone)*skin.get_bind_pose(i))
 	var local := PackedVector3Array()
 	local.resize(len(verts))
+	var distances := PackedFloat32Array()
+	distances.resize(len(verts))
 	var eligible := PackedByteArray()
 	eligible.resize(len(verts))
 	for i in len(verts):
@@ -694,7 +757,7 @@ func _cut(id,unit,sk,variant):
 		for j in stride:
 			if weights[k+j]>0 and use[bones[k+j]]:
 				amount += weights[k+j]
-				if joint and distal[bones[k+j]]: beyond += weights[k+j]
+				if (joint or head) and distal[bones[k+j]]: beyond += weights[k+j]
 		if amount < (0.12 if joint else 0.001) and not torso:
 			continue
 		var v := Vector3.ZERO
@@ -703,8 +766,11 @@ func _cut(id,unit,sk,variant):
 				v += (transforms[bones[k+j]]*verts[i])*weights[k+j]
 		local[i] = v-cut
 		# A folded knee or elbow can put distal bones behind the cut plane.
-		var edge = length*0.032*sin(local[i].x*63.0+local[i].z*31.0)
-		if joint:
+		var edge = minf(0.006,length*0.018)*sin(local[i].x*63.0+local[i].z*31.0)
+		distances[i] = axis.dot(local[i])-edge
+		if head:
+			if beyond>=0.42 or (amount>=0.32 and distances[i]>0): eligible[i]=1
+		elif joint:
 			if beyond>=0.45 or (amount>=0.48 and axis.dot(local[i])>edge):
 				eligible[i] = 1
 		elif amount>0.005 and axis.dot(local[i])>edge:
@@ -718,36 +784,13 @@ func _cut(id,unit,sk,variant):
 	var uv = a[Mesh.ARRAY_TEX_UV]
 	var original = body.mesh
 	var material = body.get_active_material(0)
-	var layer = null
-	var stains := PackedColorArray()
-	var strength = _absorption()
-	var texture_map = null
-	if material is StandardMaterial3D and material.transparency==BaseMaterial3D.TRANSPARENCY_DISABLED and not material.vertex_color_use_as_albedo:
-		texture_map = material.albedo_texture
-	elif material is ShaderMaterial and material.shader and material.get_shader_parameter("albedo_tex") is Texture2D and not "COLOR" in material.shader.code:
-		texture_map = material.get_shader_parameter("albedo_tex")
-	var previous_layer = body.material_overlay
-	var available = previous_layer==null or (not effects[id].is_empty() and previous_layer==effects[id].back().layer)
-	if texture_map and available:
-		layer = _cloth(texture_map,strength)
-		if a[Mesh.ARRAY_COLOR]!=null:
-			stains = a[Mesh.ARRAY_COLOR].duplicate()
-		else:
-			stains.resize(len(verts))
-			stains.fill(Color.WHITE)
-		var paired = not effects[id].is_empty() and effects[id].back().layer!=null
-		var reach = clampf(length*0.80,0.14,0.34)
-		var phase = float(id%173)*0.37
-		for i in len(verts):
-			var alpha = stains[i].a if paired else 1.0
-			if local[i]!=Vector3.ZERO:
-				var pos = verts[i]
-				var grain = sin(pos.x*67.0+pos.z*43.0)*cos(pos.y*89.0+phase)
-				var radial = local[i].slide(axis).length()
-				var d = (abs(axis.dot(local[i]))+0.16*radial)/reach
-				alpha = minf(alpha,clampf(d+0.075*grain,0,1))
-			stains[i].a = alpha
-		a[Mesh.ARRAY_COLOR] = stains
+	var seam := []
+	var inv = Quaternion(Vector3.UP,axis).inverse()
+	var can_clip = not torso and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
+	var ctx = {}
+	if can_clip:
+		ctx = {"limit":length*0.252 if joint else 0.0,"cache":{},"local":local,"distance":distances,"arrays":a,"rotation":inv,"side":eligible,"stride":stride,"bind_index":bind,
+			"inverse":transforms[bind].affine_inverse()*Transform3D(Basis.IDENTITY,cut)}
 	var boundary := {}
 	var count = 0
 	var crown = -INF
@@ -759,35 +802,45 @@ func _cut(id,unit,sk,variant):
 		var x = indices[k]
 		var y = indices[k+1]
 		var z = indices[k+2]
-		if eligible[x]+eligible[y]+eligible[z] >= 2 and local[x]!=Vector3.ZERO and local[y]!=Vector3.ZERO and local[z]!=Vector3.ZERO:
+		var total = eligible[x]+eligible[y]+eligible[z]
+		var valid = local[x]!=Vector3.ZERO and local[y]!=Vector3.ZERO and local[z]!=Vector3.ZERO
+		if can_clip and valid and total>0 and total<3:
+			var near = true
+			for i in [x,y,z]:
+				if (distances[i]>0)!=(eligible[i]==1) or local[i].length()>maxf(0.14,length*0.48):
+					near = false
+					break
+			if near:
+				_clip_face(ctx,[x,y,z],keep,null if head else st,seam)
+				count+=1
+				if not head: detached+=1
+				continue
+		if total>=2 and valid:
 			for pair in [[x,y],[y,z],[z,x]]:
 				var key = Vector2i(mini(pair[0],pair[1]),maxi(pair[0],pair[1]))
 				if not boundary.erase(key):
 					boundary[key] = true
 			count += 1
-			if head and axis.dot((local[x]+local[y]+local[z])/3.0)<crown*0.62:
+			if head and (unit.get("helmet_off")==true or minf(axis.dot(local[x]),minf(axis.dot(local[y]),axis.dot(local[z])))<crown*0.72):
 				continue
 			detached += 1
 			for i in [x,y,z]:
 				if uv!=null:
 					st.set_uv(uv[i])
-				if not stains.is_empty(): st.set_color(stains[i])
 				st.add_vertex(local[i])
 		else:
 			keep.append(x)
 			keep.append(y)
 			keep.append(z)
-	if count < 10 or detached==0:
+	if count < 10 or (not head and detached==0):
 		return
 	var radius = length*0.21
 	if torso: radius = 0.16
 	elif head: radius = 0.075
 	elif wrist: radius = 0.044
 	elif ankle: radius = 0.061
-	var seam := []
-	var detached_seam := []
+	var detached_seam = seam.duplicate()
 	var rim := {}
-	var inv = Quaternion(Vector3.UP,axis).inverse()
 	var to_mesh = Transform3D.IDENTITY
 	var lock_rim = joint and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
 	if lock_rim:
@@ -796,6 +849,7 @@ func _cut(id,unit,sk,variant):
 		var x = keep[k]
 		var y = keep[k+1]
 		var z = keep[k+2]
+		if maxi(x,maxi(y,z))>=eligible.size(): continue
 		if not (eligible[x] or eligible[y] or eligible[z]):
 			continue
 		if lock_rim:
@@ -807,7 +861,7 @@ func _cut(id,unit,sk,variant):
 				var u = inv*local[pair[0]]
 				var v = inv*local[pair[1]]
 				# Exclude remote clothing islands and long bridges from the cap.
-				if not torso and not head:
+				if not torso:
 					var bound = maxf(radius*1.95,0.10)
 					if maxf(u.length(),v.length())>bound or abs(u.y)>radius or abs(v.y)>radius: continue
 					if u.distance_to(v)>radius*1.5: continue
@@ -821,7 +875,13 @@ func _cut(id,unit,sk,variant):
 					v = rim[pair[1]]
 				seam.append([u,v])
 	if seam.size()<3:
-		return
+		if not head: return
+		# Separate head and collar meshes may not share any triangle edges.
+		seam.clear()
+		for i in 16:
+			var u = TAU*i/16
+			var v = TAU*(i+1)/16
+			seam.append([Vector3(cos(u),0,sin(u))*radius,Vector3(cos(v),0,sin(v))*radius])
 	a[Mesh.ARRAY_VERTEX] = verts
 	a[Mesh.ARRAY_WEIGHTS] = weights
 	a[Mesh.ARRAY_BONES] = bones
@@ -835,10 +895,13 @@ func _cut(id,unit,sk,variant):
 	add_child(parts)
 	parts.global_position = cut
 	var limb := MeshInstance3D.new()
-	st.generate_normals()
-	limb.mesh = st.commit()
+	if detached>0:
+		st.generate_normals()
+		limb.mesh = st.commit()
+	else:
+		# A missing helmet must not cancel the neck cut.
+		limb.mesh = PointMesh.new()
 	limb.material_override = material
-	limb.material_overlay = layer
 	parts.add_child(limb)
 	var cap := Node3D.new()
 	parts.add_child(cap)
@@ -863,12 +926,11 @@ func _cut(id,unit,sk,variant):
 	var impulse = mass_factor*(0.68+0.62*hit.chance)
 	var velocity = heading*rng.randf_range(2.4,3.8)*impulse+Vector3.UP*rng.randf_range(2.5,4.2)*impulse
 	if head:
-		limb.visible = unit.get("helmet_off")!=true
+		limb.visible = detached>0 and unit.get("helmet_off")!=true
 	var spin_axis = (heading.cross(Vector3.UP)+Vector3.UP*rng.randf_range(-0.55,0.55)).normalized()
 	var part = {"center":limb.mesh.get_aabb().get_center(),"head":head,"axis":axis,"age":0.0,"resting":false,"check":0.0,"base":unit.global_position.y,"vel":velocity,"rotation_axis":spin_axis,"spin":rng.randf_range(4.0,9.0)*mass_factor,"bounce":0.31 if head else 0.17,"torso":torso,"limb":limb,"radius":radius,"fraction":fraction,"sk":sk,"idx":idx,"tip":tip,"cap":cap,"body":body,"original":original,"replace":replace,"parts":parts}
 	var pose = (sk.global_basis*sk.get_bone_global_pose(idx).basis).orthonormalized()
-	part.merge({"rim_basis":pose.inverse()*cap.basis,"strength":strength,"previous_layer":previous_layer,"layer":layer,"elapsed":0.0,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
+	part.merge({"rim_basis":pose.inverse()*cap.basis,"marks":0,"last_mark":Vector3.ZERO,"local_rest":sk.position,"shift":Vector3.ZERO,"next_contact":0.65,"last_root":Vector3.INF})
 	effects[id].append(part)
 	body.mesh = replace
-	if layer: body.material_overlay = layer
 	api.log_info("split "+str([unit.name,hit.kind,variant,count,fraction]))
