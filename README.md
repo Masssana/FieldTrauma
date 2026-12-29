@@ -32,4 +32,4 @@ Torn fabric uses the original uniform texture. Fraying controls the short folds 
 
 ## Optional Free Camera
 
-Copy extras/free_camera into mods as free_camera. It works independently in offline games. Toggle with F6. Look with the mouse, fly with WASD, move up with E and down with Q. Shift boosts speed and the wheel adjusts it. Esc returns to the game camera. The game keeps running.
+Copy extras/free_camera into mods as free_camera. It works independently in offline games. Toggle with V (physical key) or F6. Look with the mouse, fly with WASD, move up with E and down with Q. Shift boosts speed and the wheel adjusts it. Esc returns to the game camera. The game keeps running.
