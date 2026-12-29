@@ -25,3 +25,11 @@ In 0.14.0, shell explosions within 1.35 m at default radius can split several cl
 Head damage is limited to eligible close, heavy explosions. Head, torso and multiple-limb weights compete. When their sum exceeds 100, they are normalized. Fraying and visual radius are adjustable. Settings do not change game damage. Attribution to nearby explosions can be imperfect.
 
 Tested on macOS with DefiladeSE 1.3.0. Appearance depends on the soldier rig. No game assets are bundled.
+
+## 0.15.0
+
+Torn fabric uses the original uniform texture. Fraying controls the short folds around the opening. The visual body can settle up to 48 cm below its starting position on even ground. Collision shapes and game damage are unchanged.
+
+## Optional Free Camera
+
+Copy extras/free_camera into mods as free_camera. It works independently in offline games. Toggle with F6. Look with the mouse, fly with WASD, move up with E and down with Q. Shift boosts speed and the wheel adjusts it. Esc returns to the game camera. The game keeps running.
