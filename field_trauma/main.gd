@@ -116,9 +116,12 @@ func _radius_scale():
 func _reach(strength):
 	return 5.0*strength*_radius_scale()
 
+func _shell_core(hit):
+	return hit.kind=="shell.gd" and hit.distance<1.35*_radius_scale()
+
 # Mutually exclusive outcomes. Keep unused probability for a single limb.
 func _category(hit, roll):
-	if not hit.kind in HEAVY or hit.chance<=0.52:
+	if not _shell_core(hit) and (not hit.kind in HEAVY or hit.chance<=0.52):
 		return "ordinary"
 	var torso = _percent("torso_percent",13) if hit.distance<2.1*_radius_scale() else 0.0
 	var head = _percent("head_percent",29)
@@ -426,9 +429,13 @@ void fragment(){
 	float veins = grain(pos*vec3(117.0,29.0,145.0));
 	float detail = grain(pos*290.0);
 	float patches = grain(pos*32.0);
-	float h = veins*0.55+detail*0.18+patches*0.27;
-	ALBEDO = pow(COLOR.rgb,vec3(2.2))*(0.62+0.78*h);
-	ROUGHNESS = clamp(0.83-moisture*0.34-h*0.23-patches*0.13,0.27,0.74);
+	float ridge = grain(pos*vec3(240.0,46.0,210.0)+vec3(patches*3.0));
+	float h = veins*0.38+detail*0.14+patches*0.29+ridge*0.19;
+	float fiber = smoothstep(0.65,0.87,ridge)*smoothstep(0.42,0.72,veins);
+	float cavity = smoothstep(0.26,0.65,h);
+	ALBEDO = pow(COLOR.rgb,vec3(2.2))*mix(vec3(0.34,0.24,0.30),vec3(1.48,1.18,1.02),cavity);
+	ALBEDO = mix(ALBEDO,vec3(0.46,0.19,0.105),fiber*0.46*moisture);
+	ROUGHNESS = clamp(0.94-moisture*0.42-cavity*0.38-detail*0.14,0.24,0.8);
 	vec3 n = FRONT_FACING ? NORMAL : -NORMAL;
 	vec3 dx = dFdx(VERTEX), dy = dFdy(VERTEX);
 	vec3 grad = cross(dy,n)*dFdx(h)+cross(n,dx)*dFdy(h);
@@ -508,8 +515,9 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 			st.set_color(Color("33100e") if edge else Color("480e0b").lerp(Color("902c21"),tone))
 			st.add_vertex(v)
 		# Fold a narrow, irregular rim inward from the actual garment edge.
-		var fold = depth*(0.04+0.065*abs(sin(a.z*58.0)))
-		for v in [a,b,a.lerp(c,0.42)+fold,b,b.lerp(d,0.42)+fold,a.lerp(c,0.42)+fold]:
+		var fold = depth*(0.032+0.085*abs(sin(a.z*58.0+phase)))
+		var fold_b = depth*(0.032+0.085*abs(sin(b.z*58.0+phase)))
+		for v in [a,b,a.lerp(c,0.42)+fold,b,b.lerp(d,0.42)+fold_b,a.lerp(c,0.42)+fold]:
 			st.set_color(Color("482a21") if v==a or v==b else Color("240e09"))
 			st.add_vertex(v)
 		var wear = sin(phase+33.0*a.x/radius+19.0*a.z/radius)
@@ -517,7 +525,8 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 			var root = a.lerp(b,0.42)
 			var tip = root.lerp(center,0.12)+depth*fray*(0.035+0.065*wear)
 			var strand = (b-a).normalized()*minf(0.004,radius*0.04)
-			for v in [root-strand,root+strand,tip]:
+			var end = tip+strand*0.42
+			for v in [root-strand,root+strand,tip,root+strand,end,tip]:
 				st.set_color(Color("56382b") if v!=tip else Color("987759"))
 				st.add_vertex(v)
 			threads+=1
@@ -551,6 +560,20 @@ func _plan(hit,sk):
 	if hit.kind=="fpv":
 		return EXTRA[rng.randi_range(0,3)]
 	var category = _category(hit,roll)
+	if _shell_core(hit) and category in ["torso","multi","head"]:
+		var side = "Left" if rng.randf()<0.5 else "Right"
+		var opposite = "Right" if side=="Left" else "Left"
+		var cuts = []
+		if category=="multi" or _percent("multi_percent",43)>rng.randf()*100.0:
+			cuts.append(side+"UpperArm")
+			cuts.append(opposite+"LowerArm")
+			# Keep both leg caps on the original rig or detach the lower body as one.
+			if category!="torso":
+				cuts.append(opposite+"UpperLeg")
+				if category=="multi": cuts.append(side+"LowerLeg")
+		if category=="head": cuts.append("Neck")
+		if category=="torso": cuts.append("Spine")
+		return cuts
 	if category=="torso": return EXTRA[9]
 	if category=="head": return EXTRA[8]
 	if category=="multi": return EXTRA[rng.randi_range(4,7)]
@@ -741,7 +764,7 @@ func _cut(id,unit,sk,variant):
 		var ancestor = bone
 		while ancestor >= 0 and ancestor != idx:
 			ancestor = sk.get_bone_parent(ancestor)
-		distal.append(ancestor==idx and bone!=idx)
+		distal.append(ancestor!=idx if torso else ancestor==idx and bone!=idx)
 		use.append(ancestor != idx or bone==idx if torso else ancestor == idx)
 		transforms.append(sk.global_transform*sk.get_bone_global_pose(bone)*skin.get_bind_pose(i))
 	var local := PackedVector3Array()
@@ -757,7 +780,7 @@ func _cut(id,unit,sk,variant):
 		for j in stride:
 			if weights[k+j]>0 and use[bones[k+j]]:
 				amount += weights[k+j]
-				if (joint or head) and distal[bones[k+j]]: beyond += weights[k+j]
+				if (joint or head or torso) and distal[bones[k+j]]: beyond += weights[k+j]
 		if amount < (0.12 if joint else 0.001) and not torso:
 			continue
 		var v := Vector3.ZERO
@@ -770,6 +793,10 @@ func _cut(id,unit,sk,variant):
 		distances[i] = axis.dot(local[i])-edge
 		if head:
 			if beyond>=0.42 or (amount>=0.32 and distances[i]>0): eligible[i]=1
+		elif torso:
+			# Keep shoulders and sleeves on the torso even in a folded pose.
+			if beyond>=0.55 or (amount>=0.45 and distances[i]>0):
+				eligible[i] = 1
 		elif joint:
 			if beyond>=0.45 or (amount>=0.48 and axis.dot(local[i])>edge):
 				eligible[i] = 1
@@ -786,7 +813,7 @@ func _cut(id,unit,sk,variant):
 	var material = body.get_active_material(0)
 	var seam := []
 	var inv = Quaternion(Vector3.UP,axis).inverse()
-	var can_clip = not torso and bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
+	var can_clip = bind>=0 and abs(transforms[bind].basis.determinant())>1e-12
 	var ctx = {}
 	if can_clip:
 		ctx = {"limit":length*0.252 if joint else 0.0,"cache":{},"local":local,"distance":distances,"arrays":a,"rotation":inv,"side":eligible,"stride":stride,"bind_index":bind,
@@ -807,7 +834,7 @@ func _cut(id,unit,sk,variant):
 		if can_clip and valid and total>0 and total<3:
 			var near = true
 			for i in [x,y,z]:
-				if (distances[i]>0)!=(eligible[i]==1) or local[i].length()>maxf(0.14,length*0.48):
+				if (distances[i]>0)!=(eligible[i]==1) or local[i].length()>(0.245 if torso else maxf(0.14,length*0.48)):
 					near = false
 					break
 			if near:
@@ -861,7 +888,10 @@ func _cut(id,unit,sk,variant):
 				var u = inv*local[pair[0]]
 				var v = inv*local[pair[1]]
 				# Exclude remote clothing islands and long bridges from the cap.
-				if not torso:
+				if torso:
+					if maxf(abs(u.y),abs(v.y))>radius*0.52: continue
+					if maxf(u.length(),v.length())>radius*1.48 or u.distance_to(v)>radius: continue
+				else:
 					var bound = maxf(radius*1.95,0.10)
 					if maxf(u.length(),v.length())>bound or abs(u.y)>radius or abs(v.y)>radius: continue
 					if u.distance_to(v)>radius*1.5: continue
@@ -897,6 +927,7 @@ func _cut(id,unit,sk,variant):
 	var limb := MeshInstance3D.new()
 	if detached>0:
 		st.generate_normals()
+		if uv!=null: st.generate_tangents()
 		limb.mesh = st.commit()
 	else:
 		# A missing helmet must not cancel the neck cut.
@@ -909,9 +940,9 @@ func _cut(id,unit,sk,variant):
 	var other := Node3D.new()
 	limb.add_child(other)
 	other.quaternion = cap.quaternion
-	_wound(cap,radius,1,id,seam,joint)
+	_wound(cap,radius,1,id,seam,joint or torso)
 	if not head:
-		_wound(other,radius,-1,id+1,detached_seam,joint)
+		_wound(other,radius,-1,id+1,detached_seam,joint or torso)
 	if torso:
 		_folds(cap,radius)
 	var side = Vector3(axis.z,0,-axis.x).normalized()
