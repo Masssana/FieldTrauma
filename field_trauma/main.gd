@@ -144,6 +144,8 @@ func _mod_init(a):
 	_slider("multi_percent","Несколько конечностей (%)","Если сумма трёх шансов выше 100%, они уменьшаются пропорционально.",43)
 	_slider("radius_percent","Радиус эффекта (%)","100 — обычный радиус. Влияет только на визуальный эффект, без изменения урона.",100,300,10)
 	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
+	_slider("fabric_percent","Кровь на ткани (%)","Интенсивность на новых телах и отделённых частях. 0 отключает также повреждения жилета и бока.",85)
+	_slider("vest_percent","Жилет и бок (%)","Шанс дополнительного повреждения при близком взрыве, если туловище осталось целым.",55)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -199,6 +201,7 @@ func _process(delta):
 					if axis.length()>0.001:
 						var pose = (e.sk.global_basis*e.sk.get_bone_global_pose(e.idx).basis).orthonormalized()
 						e.cap.global_basis = pose*e.rim_basis
+			_update_fabric(effects[id])
 		else:
 			_apply(id,unit)
 
@@ -398,6 +401,8 @@ func _restore(id):
 		var e = effects[id][i]
 		if i==0 and is_instance_valid(e.sk) and e.sk.position.is_equal_approx(e.local_rest+e.shift):
 			e.sk.position = e.local_rest
+		if e.has("fabric") and is_instance_valid(e.body) and e.body.material_overlay==e.fabric:
+			e.body.material_overlay=e.previous_overlay
 		if is_instance_valid(e.body) and e.body.mesh == e.replace:
 			e.body.mesh = e.original
 		if is_instance_valid(e.parts):
@@ -509,15 +514,17 @@ func _wound(parent, radius, sign_y, seed_value, edges, joint=false):
 		var inner := []
 		for v in pair:
 			var noise = sin(v.x/radius*11.0+seed_value%23)*cos(v.z/radius*9.0)
-			inner.append(center.lerp(v,0.78+noise*0.035)+depth*(0.015+noise*0.035))
+			inner.append(center.lerp(v,0.78+noise*0.079)+depth*(0.015+noise*0.079))
 		var c = inner[0]
 		var d = inner[1]
-		var mid = center-depth*0.10
-		var m = mid.lerp(c,0.48)+depth*0.022*sin(c.x*51.0)
-		var n = mid.lerp(d,0.48)+depth*0.022*sin(d.x*51.0)
-		for v in [a,b,c,b,d,c,c,d,m,d,n,m,m,n,mid]:
+		var mid = center-depth*0.15+Vector3(sin(phase),0,cos(phase))*radius*0.12
+		var m = mid.lerp(c,0.48)+depth*0.058*sin(c.x*51.0)
+		var n = mid.lerp(d,0.48)+depth*0.058*sin(d.x*51.0)
+		var u = mid.lerp(m,0.41)+depth*0.055*sin(m.z*112.0+phase)
+		var w = mid.lerp(n,0.41)+depth*0.055*sin(n.z*112.0+phase)
+		for v in [a,b,c,b,d,c,c,d,m,d,n,m,m,n,u,n,w,u,u,w,mid]:
 			var edge = v==a or v==b
-			var tone = 0.46+0.22*sin((v.x+v.z)*8.0/radius)+0.13*cos(v.z*17.0/radius)
+			var tone = 0.18 if v==mid or v==u or v==w else 0.46+0.22*sin((v.x+v.z)*8.0/radius)+0.13*cos(v.z*17.0/radius)
 			st.set_color(Color("33100e") if edge else Color("480e0b").lerp(Color("902c21"),tone))
 			st.add_vertex(v)
 		# Fold a narrow, irregular rim inward from the actual garment edge.
@@ -639,7 +646,9 @@ func _build(id,unit,sk,plan):
 	effects[id] = []
 	for variant in plan:
 		_cut(id,unit,sk,variant)
-	if effects[id].is_empty():
+	if not effects[id].is_empty():
+		_attach_fabric(id,effects[id])
+	else:
 		api.log_info("unsupported rig or cut "+str([unit.name,plan,sk.get_path()]))
 
 # Bind the cut edge and the cap to the same bone. Otherwise a blended
@@ -736,12 +745,12 @@ func _cloth(parent, fabric, material, radius, phase, direction):
 		var width = a.distance_to(b)
 		if width<0.004 or width>radius*0.9: continue
 		var wave = sin(phase+atan2(a.z,a.x)*5.0+cos(a.z*58.0))
-		if wave < -0.58: continue
+		if wave < -0.78: continue
 		var grain = sin(a.x*161.0+a.z*143.0+phase)
-		var size = minf(width*0.92,radius*0.20)*fray*(0.84+0.38*grain)
-		var fold = (Vector3.UP*direction-a.slide(Vector3.UP).normalized()*0.38)*size
-		var middle = a.lerp(b,0.5)+fold*(0.62+0.22*wave)
-		var points = [a,b,a.lerp(b,0.09)+fold,b.lerp(a,0.10)+fold*(0.68-0.21*grain),middle]
+		var size = minf(width*2.3,radius*0.47)*fray*(0.84+0.38*grain)
+		var fold = (Vector3.UP*direction-a.slide(Vector3.UP).normalized()*0.12)*size
+		var middle = a.lerp(b,0.5)+fold*(0.49+0.25*wave)
+		var points = [a,b,a.lerp(b,0.09)+fold,b.lerp(a,0.10)+fold*(0.61-0.30*grain),middle]
 		var u = entry[1][0]
 		var v = entry[1][1]
 		var offset = (v-u).orthogonal()*minf(size/width,0.45)
@@ -785,7 +794,7 @@ func _cut(id,unit,sk,variant):
 	if wrist or ankle:
 		fraction = 0.91
 	elif head:
-		fraction = 0.48
+		fraction = [0.29,0.51,0.44,0.38,0.6,0.32][id%6]
 	elif torso:
 		fraction = 0.22
 	var cut = start+axis*length*fraction
@@ -819,7 +828,7 @@ func _cut(id,unit,sk,variant):
 	var distances := PackedFloat32Array()
 	distances.resize(len(verts))
 	var phase = float((id+idx*31)%997)*0.13
-	var amplitude = minf(0.009,length*0.024)
+	var amplitude = 0.014 if head else minf(0.012,length*0.038)
 	var eligible := PackedByteArray()
 	eligible.resize(len(verts))
 	for i in len(verts):
@@ -963,6 +972,22 @@ func _cut(id,unit,sk,variant):
 			var u = TAU*i/16
 			var v = TAU*(i+1)/16
 			seam.append([Vector3(cos(u),0,sin(u))*radius,Vector3(cos(v),0,sin(v))*radius])
+	# Retained belt triangles can still reference the pelvis. Bind their
+	# remaining vertices to the spine in the current pose before it moves.
+	if torso and lock_rim:
+		var visited=PackedByteArray()
+		visited.resize(eligible.size())
+		for i in keep:
+			if i>=visited.size() or visited[i]: continue
+			visited[i]=1
+			for j in stride:
+				var k=i*stride+j
+				if weights[k]<=0 or not distal[bones[k]]: continue
+				verts[i]=to_mesh*local[i]
+				for slot in stride:
+					bones[i*stride+slot]=bind
+					weights[i*stride+slot]=1.0 if slot==0 else 0.0
+				break
 	a[Mesh.ARRAY_VERTEX] = verts
 	a[Mesh.ARRAY_WEIGHTS] = weights
 	a[Mesh.ARRAY_BONES] = bones
@@ -994,9 +1019,9 @@ func _cut(id,unit,sk,variant):
 	_wound(cap,radius,1,id,seam,joint or torso)
 	if not head:
 		_wound(other,radius,-1,id+1,detached_seam,joint or torso)
-	if can_clip and not head:
+	if can_clip:
 		_cloth(cap,ctx.fabric,material,radius,phase,1.0)
-		_cloth(other,ctx.fabric,material,radius,phase,-1.0)
+		if not head: _cloth(other,ctx.fabric,material,radius,phase,-1.0)
 	if torso:
 		_folds(cap,radius)
 	var side = Vector3(axis.z,0,-axis.x).normalized()
@@ -1019,3 +1044,211 @@ func _cut(id,unit,sk,variant):
 	effects[id].append(part)
 	body.mesh = replace
 	api.log_info("split "+str([unit.name,hit.kind,variant,count,fraction]))
+
+
+# One shared shader, one set of anchors per casualty. The existing game
+# material remains responsible for the uniform, markings and vanilla effects.
+var fabric_shader: Shader
+
+func _fabric_material(texture,seed_value):
+	if not fabric_shader:
+		fabric_shader=Shader.new()
+		fabric_shader.code="""shader_type spatial;
+render_mode cull_disabled,depth_draw_never;
+uniform sampler2D uniform_map : source_color,filter_linear_mipmap_anisotropic;
+uniform vec3 anchor[4];
+uniform int count;
+uniform vec4 spans;
+uniform float opacity;
+uniform bool loose;
+uniform bool wound;
+uniform bool side_hit;
+uniform mat4 chest;
+uniform vec3 offset;
+varying vec3 origin;
+uniform float seed;
+uniform vec2 size_xy;
+uniform float rotation;
+uniform bool metallic_hit;
+uniform int style;
+varying vec3 wp;
+float grit(vec3 p){
+	p = fract(p*0.1031);
+	p += dot(p,p.yzx+33.33);
+	return fract((p.x+p.y)*p.z);
+}
+float grain(vec3 p){
+	vec3 f = fract(p);
+	vec3 i = floor(p);
+	f = f*f*(3.0-2.0*f);
+	return mix(mix(mix(grit(i),grit(i+vec3(1,0,0)),f.x),
+	mix(grit(i+vec3(0,1,0)),grit(i+vec3(1,1,0)),f.x),f.y),
+	mix(mix(grit(i+vec3(0,0,1)),grit(i+vec3(1,0,1)),f.x),
+	mix(grit(i+vec3(0,1,1)),grit(i+vec3(1,1,1)),f.x),f.y),f.z);
+}
+
+vec2 plane(vec3 p){
+	float c=cos(rotation),s=sin(rotation);
+	return mat2(vec2(c,s),vec2(-s,c))*(side_hit?p.zy:p.xy)/size_xy;
+}
+void vertex(){
+	wp=(MODEL_MATRIX*vec4(VERTEX,1.)).xyz;
+	origin=MODEL_MATRIX[3].xyz;
+}
+void fragment(){
+	vec3 p=wp-(loose?origin:anchor[0]);
+	float span=spans.x;
+	for(int i=1;i<4;i++){
+		if(i<count && distance(wp,anchor[i])*span<length(p)*spans[i]){
+			p=wp-anchor[i]; span=spans[i];
+		}
+	}
+	float limb_d=length(p)/span;
+	vec3 local=(chest*vec4(wp,1.)).xyz;
+	vec3 delta=local-offset;
+	float face=side_hit?smoothstep(.04,.11,local.x*sign(offset.x)):smoothstep(.04,.11,local.z);
+	float torso_d=length(side_hit?delta*vec3(.65,1.,1.):delta*vec3(1.,1.,.55))/.18+1.-face;
+	bool on_vest=wound && torso_d<limb_d;
+	float d=on_vest?torso_d:limb_d;
+	if(d>1.92) discard;
+	if(on_vest) p=delta;
+	vec3 base=texture(uniform_map,UV).rgb;
+	vec3 t=p+vec3(seed,0.,0.);
+	float macro=grain(t*22.);
+	float mid=grain(t*74.);
+	float small=grain(t*230.);
+	float grit1=grain(t*590.);
+	float rag=(macro-.5)*.51+(mid-.5)*.32+(small-.5)*.19+(grit1-.5)*.1;
+
+	float cut=0.,lip=0.,dent=0.;
+	if(on_vest){
+		vec2 q=plane(p);
+		q.y+=.23*sin(q.x*4.+seed)+.16*sin(q.x*9.);
+		float thread=grain(t*vec3(127.,340.,48.));
+		float r=length(q)+rag*1.42+.26*(thread-.5);
+		if(style%3==1) r=min(r,length(vec2(q.x*1.25+.3,q.y*2.7+2.6))+rag);
+		if(style%3==2) r=min(r,length(vec2(q.x*1.35-.3,3.*q.y+q.x*1.8-2.7))+rag);
+		if(style>=12){
+			vec2 b=p.xy;
+			r=10.;
+			for(int j=0;j<5;j++){
+				if(j>style%4+1) break;
+				float f=float(j);
+				vec2 shift=vec2(sin(f*9.+seed),cos(f*17.+seed))*.055;
+				vec2 u=b-shift;
+				if(style>17) {u.x+=.6*u.y;u.x*=.46;u.y*=1.33;}
+				r=min(r,length(u)/(.011+.012*fract(seed+f*.79))+rag*1.35);
+			}
+		}
+		cut=(1.-smoothstep(.67,.81,r))*face;
+		lip=(1.-smoothstep(.012,.19,abs(r-.82)))*face;
+		dent=(1.-smoothstep(.15,1.5,r))*face;
+	}
+	float weave=grain(t*vec3(84.,480.,170.));
+	float run=grain(t*vec3(164.,19.,154.));
+	float bleed=d+rag*1.46-(.07+max(0.,run-.55)*1.25)*smoothstep(.0,.08,-p.y);
+	if(on_vest){bleed+=.05+.12*mid;}
+	float soak=1.-smoothstep(.48,1.05,bleed);
+	float wet=1.-smoothstep(.34,.79,bleed+small*.09);
+	float specks=smoothstep(.74,.87,mid*.71+small*.29)*(1.-smoothstep(.85,1.84,d));
+	float mist=smoothstep(.78,.93,small)*(1.-smoothstep(.6,1.45,d));
+	if(on_vest && metallic_hit){ soak*=.12; wet*=.12; specks*=.05; mist*=.08; }
+	float value=dot(base,vec3(.3,.55,.15));
+	vec3 dyed=base*vec3(.48,.07,.043)+vec3(.021,.001,.001);
+	vec3 stain=mix(dyed,vec3(.088,.003,.002)*(.29+value*2.55+mid*.58),wet);
+	vec3 col=mix(base,stain,clamp(soak+specks+mist*.6,0.,1.));
+	vec3 tear=(on_vest && metallic_hit)?vec3(.014,.014,.013):vec3(.048,.0018,.0012);
+	col=mix(col,tear*(.08+mid*small*2.8+weave*.31),cut);
+	col=mix(col,base*.42+vec3(.049,.031,.018),lip*(.13+.85*weave));
+	ALPHA=opacity*clamp(soak+specks+mist*.6+cut+lip,0.,1.);
+	ALBEDO=col*(.84+.3*grit1);
+	ROUGHNESS=clamp(.89-.32*wet-.11*mid+.18*lip,.24,.92);
+	float h=small*.00062+wet*mid*.0008+lip*(.0018+.002*weave)-cut*.004-dent*.012;
+	vec3 n=FRONT_FACING?NORMAL:-NORMAL;
+	vec3 dx=dFdx(VERTEX),dy=dFdy(VERTEX);
+	vec3 g=cross(dy,n)*dFdx(h)+cross(n,dx)*dFdy(h);
+	NORMAL=normalize(n-g/max(abs(dot(dx,cross(dy,n))),.00000008));
+}"""
+	var layer=ShaderMaterial.new()
+	layer.shader=fabric_shader
+	layer.set_shader_parameter("uniform_map",texture)
+	layer.set_shader_parameter("seed",seed_value)
+	layer.set_shader_parameter("size_xy",Vector2.ONE)
+	return layer
+
+func _attach_fabric(id,group):
+	var intensity=_percent("fabric_percent",85)*0.01
+	if intensity<=0: return
+	var first=group[0]
+	var body=first.body
+	var original=body.get_active_material(0)
+	var texture=null
+	if original is StandardMaterial3D:
+		texture=original.albedo_texture
+	elif original is ShaderMaterial:
+		texture=original.get_shader_parameter("albedo_tex")
+	if not texture is Texture2D: return
+	var local_rng=RandomNumberGenerator.new()
+	local_rng.seed=id
+	var layer=_fabric_material(texture,local_rng.randf_range(0,100))
+	layer.set_shader_parameter("opacity",intensity)
+	layer.set_shader_parameter("count",group.size())
+	var spans=Vector4.ZERO
+	var torso=false
+	for i in group.size():
+		var e=group[i]
+		torso=torso or e.torso
+		spans[i]=0.29 if e.torso else local_rng.randf_range(.145,.215)
+		var loose=_fabric_material(texture,local_rng.randf_range(0,100))
+		loose.set_shader_parameter("opacity",intensity)
+		loose.set_shader_parameter("loose",true)
+		loose.set_shader_parameter("spans",Vector4.ONE*spans[i])
+		if not e.head: e.limb.material_overlay=loose
+		for parent in [e.cap,e.limb]:
+			for mesh in parent.find_children("*","MeshInstance3D",true,false):
+				if mesh.material_override==original:
+					mesh.material_overlay=layer if parent==e.cap else loose
+	layer.set_shader_parameter("spans",spans)
+	var rig=[]
+	for name in ["LeftUpperArm","RightUpperArm","Neck","Spine"]:
+		rig.append(first.sk.find_bone(name))
+	var hit=selected[id]
+	if not torso and not rig.has(-1) and hit.chance>0.35 and local_rng.randf()*100.0<_percent("vest_percent",55):
+		var side=local_rng.randf()<0.5
+		var style=local_rng.randi_range(0,11 if side else 23)
+		var direction=_world(first.sk,rig[0])-_world(first.sk,rig[1])
+		var sign_x=1.0 if direction.dot(hit.origin-_world(first.sk,rig[3]))>=0 else -1.0
+		layer.set_shader_parameter("wound",true)
+		layer.set_shader_parameter("side_hit",side)
+		layer.set_shader_parameter("style",style)
+		layer.set_shader_parameter("metallic_hit",not side and style in [0,1,7,13,16,19,23])
+		var offset=Vector3(sign_x*.155,-local_rng.randf_range(.19,.34),.046) if side else Vector3(sign_x*local_rng.randf_range(.01,.09),-local_rng.randf_range(.16,.29),.155)
+		layer.set_shader_parameter("offset",offset)
+		layer.set_shader_parameter("rotation",local_rng.randf_range(-1.25,1.25))
+		layer.set_shader_parameter("size_xy",Vector2(local_rng.randf_range(.05,.106),local_rng.randf_range(.017,.045)))
+		first.rig=rig
+	first.fabric=layer
+	first.previous_overlay=body.material_overlay
+	layer.next_pass=first.previous_overlay
+	body.material_overlay=layer
+	_update_fabric(group)
+
+func _update_fabric(group):
+	if group.is_empty() or not group[0].has("fabric"): return
+	var e=group[0]
+	if not is_instance_valid(e.sk): return
+	var anchors=PackedVector3Array([Vector3.ZERO,Vector3.ZERO,Vector3.ZERO,Vector3.ZERO])
+	for i in group.size(): anchors[i]=group[i].cap.global_position
+	if not e.has("last_anchors") or anchors!=e.last_anchors:
+		e.fabric.set_shader_parameter("anchor",anchors)
+		e.last_anchors=anchors
+	if not e.has("rig"): return
+	var bones=e.rig
+	var neck=_world(e.sk,bones[2])
+	var up=(neck-_world(e.sk,bones[3])).normalized()
+	var across=(_world(e.sk,bones[0])-_world(e.sk,bones[1])).slide(up).normalized()
+	if across.length_squared()<.9 or up.length_squared()<.9: return
+	var frame=Transform3D(Basis(across,up,across.cross(up)),neck)
+	if not e.has("last_frame") or not e.last_frame.is_equal_approx(frame):
+		e.fabric.set_shader_parameter("chest",frame.affine_inverse())
+		e.last_frame=frame
