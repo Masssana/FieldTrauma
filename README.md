@@ -10,23 +10,27 @@ Unofficial offline visual effects for Defilade. Contains graphic injury effects.
 
 To upgrade, replace the previous field_trauma folder. To remove, close the game and move it outside mods.
 
-## 0.13.0
+## 0.16.0
 
-Cuts now split triangles along the edge where the rig supports it. The two sides share intersection points. The mod also follows the head bone and handles separate collar meshes and missing helmets.
+New cuts can stain the uniform and detached pieces. Close explosions can also leave a tear or a cluster of punctures on the vest or flank if the torso stays intact. The shader follows the pose. These effects apply to dead soldiers only. Defilade still handles pools, splashes and drag trails.
 
-Defilade controls uniform coloring, pools, drag trails and splashes. Field Trauma only adds short contact marks as detached limbs hit or slide over the ground. The cloth absorption settings were removed.
+- **Кровь на ткани** sets the strength of the new layer (default 85%). Set it to zero to keep cuts without the extra stains or tears.
+- **Жилет и бок** sets the chance of extra torso damage on eligible casualties (default 55%). Set it to zero to keep stains around cuts only.
+- **Потрёпанность ткани** adjusts the loose edges.
+
+Changes apply to new effects. The mod also adds short contact marks as detached limbs slide over the ground.
 
 The mod checks ground support under the torso and hips. Some craters have a flat collision floor, so bodies can appear above the visible bottom.
 
 ## Settings
 
-In 0.14.0, shell explosions within 1.35 m at default radius can split several clothed parts. The game reports proximity, so a close miss can count too. The multiple-limb slider also controls the chance of extra cuts on head and torso outcomes in this zone. Set it to zero to disable combinations. Detached pieces use the soldier’s original uniform.
+Shell explosions within 1.35 m at default radius can split several clothed parts. The game reports proximity, so a close miss can count too. The multiple-limb slider also controls the chance of extra cuts on head and torso outcomes in this zone. Set it to zero to disable combinations. Detached pieces use the soldier’s original uniform.
 
 Head damage is limited to eligible close, heavy explosions. Head, torso and multiple-limb weights compete. When their sum exceeds 100, they are normalized. Fraying and visual radius are adjustable. Settings do not change game damage. Attribution to nearby explosions can be imperfect.
 
 Tested on macOS with DefiladeSE 1.3.0. Appearance depends on the soldier rig. No game assets are bundled.
 
-## 0.15.0
+## Ground contact and clothing
 
 Torn fabric uses the original uniform texture. Fraying controls the short folds around the opening. The visual body can settle up to 48 cm below its starting position on even ground. Collision shapes and game damage are unchanged.
 
