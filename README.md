@@ -10,19 +10,26 @@ Unofficial offline visual effects for Defilade. Contains graphic injury effects.
 
 To upgrade, replace the previous field_trauma folder. To remove, close the game and move it outside mods.
 
-## 0.16.0
+## 0.17.0
+
+Sleeves and collars can show a forked tear that follows the soldier’s pose. Vest tears now have split edges and visible threads. These are shader effects on existing clothing. They do not change damage, helmets, or equipment drops.
+
+Detached pieces gradually align with the ground. Sliding and spin use elapsed time. When support disappears, a piece can fall again without restarting the body settling timer.
+
+## Settings
 
 New cuts can stain the uniform and detached pieces. Close explosions can also leave a tear or a cluster of punctures on the vest or flank if the torso stays intact. The shader follows the pose. These effects apply to dead soldiers only. Defilade still handles pools, splashes and drag trails.
 
 - **Кровь на ткани** sets the strength of the new layer (default 85%). Set it to zero to keep cuts without the extra stains or tears.
 - **Жилет и бок** sets the chance of extra torso damage on eligible casualties (default 55%). Set it to zero to keep stains around cuts only.
+- **Надрывы рукавов и воротника** sets the chance of an extra tear on an intact upper arm or collar (default 50%). Set it to zero to disable these tears independently of vest damage.
 - **Потрёпанность ткани** adjusts the loose edges.
 
 Changes apply to new effects. The mod also adds short contact marks as detached limbs slide over the ground.
 
 The mod checks ground support under the torso and hips. Some craters have a flat collision floor, so bodies can appear above the visible bottom.
 
-## Settings
+## Explosion settings
 
 Shell explosions within 1.35 m at default radius can split several clothed parts. The game reports proximity, so a close miss can count too. The multiple-limb slider also controls the chance of extra cuts on head and torso outcomes in this zone. Set it to zero to disable combinations. Detached pieces use the soldier’s original uniform.
 
