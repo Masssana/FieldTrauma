@@ -24,6 +24,10 @@ const HEAVY = ["shahed","heavy_artillery_shell.gd","grad_rocket.gd","tos_rocket.
 func _observe(node):
 	if not node is Node3D or not node.get_script():
 		return
+	# Crews and reinforcements can enter the scene before the API roster.
+	if "dead" in node and "downed" in node and "revive_due" in node and "being_dragged" in node:
+		_track(node)
+		return
 	var path = node.get_script().resource_path
 	if path=="res://scripts/weapons/fpv_drone.gd":
 		if not node.finished.is_connected(_fpv):
@@ -192,6 +196,7 @@ func _process(delta):
 		if not selected.has(id) or not dead or unit.being_dragged or unit.being_healed or unit.revive_due or unit.on_stretcher:
 			_restore(id)
 		elif effects.has(id):
+			_sync_mesh(id,unit)
 			for e in effects[id]:
 				if e.head and unit.get("helmet_off")==true and is_instance_valid(e.limb):
 					e.limb.visible = false
@@ -649,13 +654,82 @@ func _apply(id,unit):
 	var sk = api.find_soldier_skeleton(unit)
 	if not sk or not sk.is_visible_in_tree():
 		return
-	var plan = _plan(selected[id],sk)
+	var hit=selected[id]
+	if not hit.has("plan"):
+		hit.plan=_plan(hit,sk)
+		hit.cut_state=rng.state
+	var plan=hit.plan
 	_build(id,unit,sk,plan)
+
+# Defilade can swap the skin after death. Blood-only copies often
+# retain the cut topology. Never cut them a second time.
+func _sync_mesh(id,unit):
+	var group=effects[id]
+	if group.is_empty(): return
+	var first=group[0]
+	var last=group.back()
+	if not is_instance_valid(first.body) or not is_instance_valid(first.sk): return
+	var current=first.body.mesh
+	if current==last.replace or not current or current.get_surface_count()!=1: return
+	if current is ArrayMesh and current.surface_get_array_len(0)==last.replace.surface_get_array_len(0) and current.surface_get_array_index_len(0)==last.replace.surface_get_array_index_len(0):
+		last.replace=current
+		return
+	var hit=selected[id]
+	if not hit.has("cut_state") or hit.get("repairs",0)>=2: return
+	hit.repairs=hit.get("repairs",0)+1
+	# Rebuild the new body's seam only. Keep the original flying parts,
+	# their contact marks and the same random choices.
+	var saved=rng.state
+	rng.state=hit.cut_state
+	var previous_layer=first.body.material_overlay
+	if first.has("fabric") and previous_layer==first.fabric:
+		first.body.material_overlay=first.previous_overlay
+	_build(id,unit,first.sk,hit.plan)
+	rng.state=saved
+	var rebuilt=effects[id]
+	if rebuilt.size()!=group.size():
+		_restore(id)
+		effects[id]=group
+		first.body.material_overlay=previous_layer
+		return
+	for i in group.size():
+		var old=group[i]
+		var fresh=rebuilt[i]
+		fresh.cap.reparent(old.parts,true)
+		old.cap.queue_free()
+		fresh.parts.queue_free()
+		for key in ["cap","original","replace","rim_basis","idx","tip","fraction"]:
+			old[key]=fresh[key]
+	for key in ["fabric","previous_overlay","rig","tear","head_mask"]:
+		if rebuilt[0].has(key): first[key]=rebuilt[0][key]
+		else: first.erase(key)
+	for key in ["last_frame","last_anchors","last_tear","last_guard"]:
+		first.erase(key)
+	effects[id]=group
+	api.log_info("Restored cuts after skin change: "+str(unit.name))
+
+func _alternate_section(variant):
+	if variant.ends_with("UpperLeg") or variant.ends_with("UpperArm"):
+		return variant.replace("Upper","Lower")
+	if variant.ends_with("LowerArm"): return variant.replace("LowerArm","Wrist")
+	if variant.ends_with("LowerLeg"): return variant.replace("LowerLeg","Ankle")
+	if variant.ends_with("Wrist"): return variant.replace("Wrist","LowerArm")
+	if variant.ends_with("Ankle"): return variant.replace("Ankle","LowerLeg")
+	return ""
 
 func _build(id,unit,sk,plan):
 	effects[id] = []
 	for variant in plan:
+		var before=effects[id].size()
+		var state=rng.state
 		_cut(id,unit,sk,variant)
+		if effects[id].size()==before:
+			# A folded joint may have no usable seam. Try one neighbouring
+			# section on that limb only, never a different injury category.
+			var fallback=_alternate_section(variant)
+			if fallback!="" and not fallback in plan:
+				rng.state=state
+				_cut(id,unit,sk,fallback)
 	if not effects[id].is_empty():
 		_attach_fabric(id,effects[id])
 	else:
@@ -1080,6 +1154,9 @@ uniform float seed;
 uniform vec2 size_xy;
 uniform float rotation;
 uniform bool metallic_hit;
+// The body atlas also contains helmet UVs. Keep this pass off the head.
+uniform vec4 head_guard;
+uniform vec3 head_axis;
 // A bone-local tear. 1 = sleeve, 2 = collar, 0 = disabled.
 uniform int tear_site;
 uniform mat4 tear_frame;
@@ -1111,6 +1188,11 @@ void vertex(){
 	origin=MODEL_MATRIX[3].xyz;
 }
 void fragment(){
+	if(!loose && head_guard.w>0.){
+		vec3 q=wp-head_guard.xyz;
+		float height=dot(q,head_axis);
+		if(height>0. && length(q-head_axis*height)<head_guard.w && height<.34) discard;
+	}
 	vec3 p=wp-(loose?origin:anchor[0]);
 	float span=spans.x;
 	for(int i=1;i<4;i++){
@@ -1298,6 +1380,9 @@ func _attach_fabric(id,group):
 				layer.set_shader_parameter("tear_site",2 if collar else 1)
 				layer.set_shader_parameter("tear_size",Vector2(local_rng.randf_range(.048,.085),local_rng.randf_range(.013,.029)))
 				layer.set_shader_parameter("tear_angle",local_rng.randf_range(-.87,.87))
+	var head_index=first.sk.find_bone("Head")
+	if head_index>=0 and rig[2]>=0:
+		first.head_mask=[rig[2],head_index]
 	first.fabric=layer
 	first.previous_overlay=body.material_overlay
 	layer.next_pass=first.previous_overlay
@@ -1313,6 +1398,16 @@ func _update_fabric(group):
 	if not e.has("last_anchors") or anchors!=e.last_anchors:
 		e.fabric.set_shader_parameter("anchor",anchors)
 		e.last_anchors=anchors
+	if e.has("head_mask"):
+		var neck_base=_world(e.sk,e.head_mask[0])
+		var skull=_world(e.sk,e.head_mask[1])
+		var direction=(skull-neck_base).normalized()
+		var guard=neck_base.lerp(skull,0.65)
+		var frame_key=[guard,direction]
+		if e.get("last_guard")!=frame_key:
+			e.fabric.set_shader_parameter("head_guard",Vector4(guard.x,guard.y,guard.z,.154))
+			e.fabric.set_shader_parameter("head_axis",direction)
+			e.last_guard=frame_key
 	if not e.has("rig"): return
 	var bones=e.rig
 	var neck=_world(e.sk,bones[2])
