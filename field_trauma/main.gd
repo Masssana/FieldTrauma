@@ -146,6 +146,7 @@ func _mod_init(a):
 	_slider("fray_percent","Потрёпанность ткани (%)","Выраженность обрывков ткани по краю.",65)
 	_slider("fabric_percent","Кровь на ткани (%)","Интенсивность на новых телах и отделённых частях. 0 отключает также повреждения жилета и бока.",85)
 	_slider("vest_percent","Жилет и бок (%)","Шанс дополнительного повреждения при близком взрыве, если туловище осталось целым.",55)
+	_slider("tear_percent","Надрывы рукавов и воротника (%)","Шанс дополнительного разрыва на погибшем бойце. Требуется кровь на ткани.",50)
 	api.log_info("Settings "+str([api.get_setting("chance_percent"),api.get_setting("torso_percent"),api.get_setting("head_percent"),api.get_setting("multi_percent"),api.get_setting("radius_percent")]))
 	rng.randomize()
 	process_mode = Node.PROCESS_MODE_ALWAYS
@@ -351,8 +352,8 @@ func _advance(e,dt):
 		if not support.is_empty() and abs((p.y-support.position.y)*support.normal.y-h)<0.07:
 			return
 		e.resting = false
-		e.age = 0.0
-		e.next_contact = 0.0
+		e.air_start = e.age
+		e.next_contact = e.age
 	e.vel.y -= 9.81*dt
 	var q = p+e.vel*dt
 	var dir = e.vel.normalized()
@@ -373,19 +374,28 @@ func _advance(e,dt):
 		var drag = 0.46
 		if ground.collider is StaticBody3D and ground.collider.physics_material_override:
 			drag = clampf(ground.collider.physics_material_override.friction,0.15,1.0)
-		e.vel = slide.move_toward(Vector3.ZERO,dt*9.81*drag)*0.91+n*speed*e.bounce
-		e.spin *= 0.55
+		# Friction acts along the surface. Scale rolling losses by elapsed
+		# time so the same slide settles similarly at 30 and 60 physics Hz.
+		var damping = exp(-dt*(2.2+1.35*drag))
+		e.vel = slide.move_toward(Vector3.ZERO,dt*9.81*drag*n.y)*damping+n*speed*e.bounce
+		e.spin *= exp(-dt*18.0)
 		if speed<1.6:
 			e.vel = e.vel.slide(n)
 			var along = obj.quaternion*e.axis
 			var tangent = along.slide(n).normalized()
-			if tangent.length()>0.5:
-				obj.quaternion = (Quaternion(along,tangent)*obj.quaternion).normalized()
-			if e.vel.length()<0.22 and (n.y>0.81 or (e.age>3 and n.y>0.62)):
+			if tangent.length()<0.5:
+				tangent = (obj.quaternion*e.rotation_axis).slide(n).normalized()
+			if tangent.length()<0.5:
+				tangent = n.cross(Vector3.RIGHT if absf(n.x)<0.9 else Vector3.FORWARD).normalized()
+			var aligned = absf(along.dot(n))<0.04
+			if not aligned and tangent.length()>0.5:
+				var goal = (Quaternion(along,tangent)*obj.quaternion).normalized()
+				obj.quaternion = obj.quaternion.slerp(goal,1.0-exp(-dt*18.0)).normalized()
+			if aligned and e.vel.length()<0.22 and (n.y>0.81 or (e.age>3 and n.y>0.62)):
 				e.vel = Vector3.ZERO
 				e.resting = true
 				e.check = e.age+0.6
-	elif q.y<e.base-25 or e.age>10:
+	elif q.y<e.base-25 or e.age-e.get("air_start",0.0)>10:
 		obj.visible = false
 		e.resting = true
 		e.check = INF
@@ -1070,6 +1080,11 @@ uniform float seed;
 uniform vec2 size_xy;
 uniform float rotation;
 uniform bool metallic_hit;
+// A bone-local tear. 1 = sleeve, 2 = collar, 0 = disabled.
+uniform int tear_site;
+uniform mat4 tear_frame;
+uniform vec2 tear_size;
+uniform float tear_angle;
 uniform int style;
 varying vec3 wp;
 float grit(vec3 p){
@@ -1110,8 +1125,19 @@ void fragment(){
 	float torso_d=length(side_hit?delta*vec3(.65,1.,1.):delta*vec3(1.,1.,.55))/.18+1.-face;
 	bool on_vest=wound && torso_d<limb_d;
 	float d=on_vest?torso_d:limb_d;
+	vec3 rip=vec3(0.);
+	bool on_rip=false;
+	if(tear_site!=0){
+		rip=(tear_frame*vec4(wp,1.)).xyz;
+		float rd=length(rip*vec3(.88,1.,1.3))/(tear_site==2?.112:.105);
+		on_rip=rd<d;
+		if(on_rip) d=rd;
+	}
 	if(d>1.92) discard;
-	if(on_vest) p=delta;
+	if(on_rip) {
+		p=rip;
+		on_vest=false;
+	} else if(on_vest) p=delta;
 	vec3 base=texture(uniform_map,UV).rgb;
 	vec3 t=p+vec3(seed,0.,0.);
 	float macro=grain(t*22.);
@@ -1144,6 +1170,29 @@ void fragment(){
 		lip=(1.-smoothstep(.012,.19,abs(r-.82)))*face;
 		dent=(1.-smoothstep(.15,1.5,r))*face;
 	}
+	// The central slit tapers into short forks. Keep the frayed thread
+	// highlight on the fabric side of the edge, out of the opening.
+	float yarn=0.;
+	if(on_rip){
+		float c=cos(tear_angle),s=sin(tear_angle);
+		vec2 q=mat2(vec2(c,s),vec2(-s,c))*p.xy/tear_size;
+		q.y+=.24*sin(4.*q.x+seed)+.16*sin(9.*q.x)+.8*rag;
+		float r=abs(q.y)+pow(abs(q.x),1.65)+rag*.95;
+		float fork=abs(q.y*2.35-2.8*q.x+.6)+abs(q.x+.19)*1.6;
+		r=min(r,fork+rag);
+		float mask=1.-smoothstep(.055,.095,abs(rip.z));
+		cut=(1.-smoothstep(.61,.79,r))*mask;
+		lip=(1.-smoothstep(.018,.26,abs(r-.88)))*mask;
+		dent=(1.-smoothstep(.32,1.45,r))*mask;
+		yarn=lip*smoothstep(.49,.8,grain(t*vec3(130.,540.,170.)));
+	}
+	if(on_vest && !side_hit){
+		vec2 strip=plane(p);
+		float line=abs(strip.y+.16*sin(strip.x*8.)+rag);
+		float split=(1.-smoothstep(.07,.21,line))*smoothstep(.42,.68,abs(strip.x))*(1.-smoothstep(.94,1.46,abs(strip.x)))*face;
+		cut=max(cut,split);
+		yarn=lip*smoothstep(.51,.81,grain(t*vec3(480.,95.,210.)));
+	}
 	float weave=grain(t*vec3(84.,480.,170.));
 	float run=grain(t*vec3(164.,19.,154.));
 	float bleed=d+rag*1.46-(.07+max(0.,run-.55)*1.25)*smoothstep(.0,.08,-p.y);
@@ -1160,10 +1209,11 @@ void fragment(){
 	vec3 tear=(on_vest && metallic_hit)?vec3(.014,.014,.013):vec3(.048,.0018,.0012);
 	col=mix(col,tear*(.08+mid*small*2.8+weave*.31),cut);
 	col=mix(col,base*.42+vec3(.049,.031,.018),lip*(.13+.85*weave));
+	col=mix(col,base*.65+vec3(.16,.104,.052),yarn*.78);
 	ALPHA=opacity*clamp(soak+specks+mist*.6+cut+lip,0.,1.);
 	ALBEDO=col*(.84+.3*grit1);
 	ROUGHNESS=clamp(.89-.32*wet-.11*mid+.18*lip,.24,.92);
-	float h=small*.00062+wet*mid*.0008+lip*(.0018+.002*weave)-cut*.004-dent*.012;
+	float h=small*.00062+wet*mid*.0008+lip*(.0018+.002*weave)+yarn*.0014-cut*.004-dent*.012;
 	vec3 n=FRONT_FACING?NORMAL:-NORMAL;
 	vec3 dx=dFdx(VERTEX),dy=dFdy(VERTEX);
 	vec3 g=cross(dy,n)*dFdx(h)+cross(n,dx)*dFdy(h);
@@ -1193,6 +1243,8 @@ func _attach_fabric(id,group):
 	var layer=_fabric_material(texture,local_rng.randf_range(0,100))
 	layer.set_shader_parameter("opacity",intensity)
 	layer.set_shader_parameter("count",group.size())
+	layer.set_shader_parameter("wound",false)
+	layer.set_shader_parameter("tear_site",0)
 	var spans=Vector4.ZERO
 	var torso=false
 	for i in group.size():
@@ -1227,6 +1279,25 @@ func _attach_fabric(id,group):
 		layer.set_shader_parameter("rotation",local_rng.randf_range(-1.25,1.25))
 		layer.set_shader_parameter("size_xy",Vector2(local_rng.randf_range(.05,.106),local_rng.randf_range(.017,.045)))
 		first.rig=rig
+	# Use a separate stream from gameplay effects so changing the slider
+	# cannot change the casualty plan or the flight of a detached part.
+	if not rig.has(-1) and local_rng.randf()*100.0<_percent("tear_percent",50):
+		var choices=[0,1,2]
+		for part in group:
+			if part.head: choices.erase(2)
+			if part.idx==rig[0]: choices.erase(0)
+			if part.idx==rig[1]: choices.erase(1)
+		if not choices.is_empty():
+			var site=choices[local_rng.randi_range(0,choices.size()-1)]
+			var collar=site==2
+			var side_sign=1.0 if local_rng.randf()<.5 else -1.0
+			var tip=first.sk.find_bone("Head" if collar else ("LeftLowerArm" if site==0 else "RightLowerArm"))
+			if tip>=0:
+				first.tear=[rig[site],tip,local_rng.randf_range(.06,.38) if collar else local_rng.randf_range(.29,.72),side_sign]
+				first.rig=rig
+				layer.set_shader_parameter("tear_site",2 if collar else 1)
+				layer.set_shader_parameter("tear_size",Vector2(local_rng.randf_range(.048,.085),local_rng.randf_range(.013,.029)))
+				layer.set_shader_parameter("tear_angle",local_rng.randf_range(-.87,.87))
 	first.fabric=layer
 	first.previous_overlay=body.material_overlay
 	layer.next_pass=first.previous_overlay
@@ -1252,3 +1323,23 @@ func _update_fabric(group):
 	if not e.has("last_frame") or not e.last_frame.is_equal_approx(frame):
 		e.fabric.set_shader_parameter("chest",frame.affine_inverse())
 		e.last_frame=frame
+
+	if e.has("tear"):
+		var info=e.tear
+		var a=_world(e.sk,info[0])
+		var b=_world(e.sk,info[1])
+		var axis=(b-a).normalized()
+		var collar=info[0]==bones[2]
+		var normal=frame.basis.z
+		if collar: normal=(normal+across*info[3]).normalized()
+		normal=normal.slide(axis).normalized()
+		if axis.length_squared()<.9: return
+		if normal.length_squared()<.9:
+			normal=across.slide(axis).normalized()
+		if normal.length_squared()<.9: return
+		var basis=Basis(axis,normal.cross(axis),normal)
+		var center=a.lerp(b,info[2])+normal*(.058 if collar else .054)
+		var transform=Transform3D(basis,center)
+		if not e.has("last_tear") or not e.last_tear.is_equal_approx(transform):
+			e.fabric.set_shader_parameter("tear_frame",transform.affine_inverse())
+			e.last_tear=transform
